@@ -191,8 +191,10 @@ when the data rows or the metadata zone are under
 `vfs.hammer2.autoreclaim_pct` free (default 25, 0 = off). The free-space
 check that writes go through (`hammer2_vfs_enospace`) kicks the thread
 when it sees the same, so a run need not wait for the tick. A run that
-gains under 1% holds off the next one for 5 minutes: the volume is really
-that full. Each run logs `auto reclaim: data A -> B free, metadata C -> D
+gains under 1% of a low zone means the volume really is that full: the
+next run waits 5 minutes, or until another 1% of the volume has been
+written, so an overwrite burst on a full volume still gets its garbage
+back. Each run logs `auto reclaim: data A -> B free, metadata C -> D
 free`; `vfs.hammer2.autoreclaim_runs` counts them and
 `vfs.hammer2.autoreclaim_debug=1` traces every check.
 
@@ -205,6 +207,12 @@ not freeze itself.
 `hammer2_thr_wait_any()` only gave up on `ETIMEDOUT`, but `tsleep()`
 times out with `EWOULDBLOCK`: the thread's timed wait never returned (the
 upstream thread did nothing on its tick, so nobody noticed). Fixed.
+
+The test suite sets `autoreclaim_pct=0` (`common.sh`): its tests run
+bulkfree by hand and count what each pass stages and frees. N4 turns it
+on and churns 3x the capacity of a 2 GB-per-disk array past a snapshot
+with no manual bulkfree; every write must succeed and the snapshot read
+back cold.
 
 ## Steps
 

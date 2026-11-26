@@ -10,6 +10,9 @@
 #       bulkfree between rounds until the allocator has wrapped the disk
 #       several times.  The snapshot must read back intact cold: its
 #       rows are referenced and must never be freed.
+#   N4  The same churn with no bulkfree run by hand: auto reclaim
+#       (vfs.hammer2.autoreclaim_pct) alone must keep every write
+#       succeeding, and the snapshot must still read back intact.
 
 SCRIPTDIR=$(dirname "$0")
 . "$SCRIPTDIR/common.sh"
@@ -224,5 +227,62 @@ else
 fi
 scrub_clean "N3"
 teardown "N3"
+
+# ----------------------------------------------------------------
+# N4: auto reclaim keeps an overwritten array writable
+# ----------------------------------------------------------------
+# N3's churn without bulkfree_n: only the kernel's bulkfree thread frees
+# rows, so each round's garbage has to come back before the next rounds
+# run out of space.  3x capacity cannot fit without at least two runs.
+setup_fresh ${N3_SIZE:-2g}
+check_v3
+sysctl -w vfs.hammer2.autoreclaim_pct=${N4_PCT:-25} > /dev/null
+runs0=$(sysctl -n vfs.hammer2.autoreclaim_runs)
+
+dd if=/dev/urandom of=$MNTPT/keep bs=1m count=128 2>/dev/null
+SH=$(sha256 -q $MNTPT/keep)
+sync
+hammer2 -s $MNTPT snapshot $MNTPT N4SNAP > /var/tmp/n4_snap.out 2>&1 ||
+    { result FAIL "N4: snapshot create failed"; cat /var/tmp/n4_snap.out; }
+sync
+cap=$(df -m $MNTPT | awk 'NR == 2 { print $2 }')
+rounds=$(( (cap * 3 + 511) / 512 ))
+r=0; werr=0
+while [ "$r" -lt "$rounds" ]; do
+    dd if=$CHUNK of=$MNTPT/scratch bs=1m conv=notrunc 2>/var/tmp/n4_dd.txt || werr=1
+    sync
+    [ "$werr" = "0" ] || break
+    r=$((r + 1))
+done
+runs=$(( $(sysctl -n vfs.hammer2.autoreclaim_runs) - runs0 ))
+used=$(used_mb)
+if [ "$werr" = "0" ] && [ "$r" = "$rounds" ]; then
+    result PASS "N4: churned $rounds x 512 MB through a ${cap} MB array, $runs auto reclaim runs, ${used} MB in use"
+else
+    result FAIL "N4: churn write failed in round $r of $rounds ($runs auto reclaim runs, ${used} MB in use)"
+    sed 's/^/      /' /var/tmp/n4_dd.txt
+fi
+if [ "$runs" -ge 2 ]; then
+    result PASS "N4: auto reclaim ran ($runs runs)"
+else
+    result FAIL "N4: auto reclaim ran $runs times for $((r * 512)) MB through ${cap} MB"
+fi
+dmesg | grep 'auto reclaim:' | tail -3 | sed 's/^/      /'
+sysctl -w vfs.hammer2.autoreclaim_pct=0 > /dev/null
+remount
+mkdir -p "$SNAP_MNT"
+snap_unmount_quiet
+if mount -t hammer2 "${DEVSPEC}@N4SNAP" "$SNAP_MNT"; then
+    if [ "$(sha256 -q $SNAP_MNT/keep 2>/dev/null)" = "$SH" ]; then
+        result PASS "N4: snapshot intact after auto reclaim (cold)"
+    else
+        result FAIL "N4: snapshot data lost to auto reclaim"
+    fi
+    snap_unmount_quiet
+else
+    result FAIL "N4: snapshot mount failed"
+fi
+scrub_clean "N4"
+teardown "N4"
 
 summary

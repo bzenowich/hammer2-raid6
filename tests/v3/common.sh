@@ -64,6 +64,10 @@ PFSPATH="${DEVSPEC}@V3TEST"
 # holds parity back is always cleared.
 sysctl -w vfs.hammer2.async_seal="${ASYNC_SEAL:-1}" > /dev/null 2>&1 || true
 sysctl -w vfs.hammer2.inject_pq_defer_ms=0 > /dev/null 2>&1 || true
+# Auto reclaim off: the tests run bulkfree themselves and count what one
+# pass stages and the next frees (N2), or fill the array on purpose.  N4
+# turns it on.
+sysctl -w vfs.hammer2.autoreclaim_pct="${AUTORECLAIM_PCT:-0}" > /dev/null 2>&1 || true
 
 
 # Build a DEVSPEC with disk index $1 excluded (for degraded mount)
