@@ -4205,6 +4205,8 @@ hammer2_voldata_modify(hammer2_dev_t *hmp)
 	}
 }
 
+extern long dirtybufspace;	/* kern/vfs_bio.c, not in sys/buf.h */
+
 /*
  * Returns 0 if the filesystem has tons of free space
  * Returns 1 if the filesystem has less than 10% remaining
@@ -4250,6 +4252,28 @@ hammer2_vfs_enospace(hammer2_inode_t *ip, off_t bytes, struct ucred *cred)
 				if (df < dt / 100 * hammer2_autoreclaim_pct ||
 				    mf < mt / 100 * hammer2_autoreclaim_pct)
 					hammer2_bulkfree_kick(hmp);
+				/*
+				 * Rows are allocated at flush time, so data
+				 * already accepted but still in dirty buffers
+				 * is not in df yet.  That can be more than
+				 * the reserve (hidirtybufspace is ~200 MB on
+				 * a 4 GB Pi, root's 2.5% of a 4 GB array is
+				 * ~100 MB): a write passed the check, its
+				 * flush found no row and the data was lost.
+				 * dirtybufspace is global, so this counts
+				 * other mounts' dirty data too; on a nearly
+				 * full volume that is the safe side.
+				 */
+				{
+					long dirty = dirtybufspace;
+
+					if (dirty < 0)
+						dirty = 0;
+					if (df > (hammer2_off_t)dirty)
+						df -= dirty;
+					else
+						df = 0;
+				}
 				if (mf < mt / 20)
 					df = 0;
 				if (free_nominal > df)
