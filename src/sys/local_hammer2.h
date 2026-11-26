@@ -2250,6 +2250,9 @@ void hammer2_bulkfree_init(hammer2_dev_t *hmp);
 void hammer2_bulkfree_uninit(hammer2_dev_t *hmp);
 int hammer2_bulkfree_pass(hammer2_dev_t *hmp, hammer2_chain_t *vchain,
 			struct hammer2_ioc_bulkfree *bfi);
+int hammer2_bulkfree_run(hammer2_dev_t *hmp, struct hammer2_ioc_bulkfree *bfi,
+			int autorun);
+void hammer2_bulkfree_kick(hammer2_dev_t *hmp);
 void hammer2_dummy_xop_from_chain(hammer2_xop_head_t *xop,
 			hammer2_chain_t *chain);
 
@@ -2656,6 +2659,9 @@ extern long hammer2_rz_bf_reclaimed;	/* referenced rows found free (must stay 0)
 extern long hammer2_rz_bf_rows_live;	/* last pass: rows the tree references */
 extern long hammer2_rz_bf_cols_live;	/* last pass: columns with a live chain */
 extern long hammer2_rz_bf_cols_dead;	/* last pass: dead columns in those rows */
+extern int hammer2_autoreclaim_pct;	/* auto reclaim below this % free */
+extern int hammer2_autoreclaim_debug;
+extern long hammer2_autoreclaim_runs;	/* auto reclaim runs (2 passes each) */
 extern long hammer2_rz_subcol_open;	/* sub-columns opened */
 extern long hammer2_rz_subcol_close;	/* sub-columns closed (pin dropped) */
 extern long hammer2_rz_subcol_chains;	/* chains placed in a sub-column */

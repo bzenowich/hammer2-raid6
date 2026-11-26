@@ -175,7 +175,8 @@ hammer2_thr_wait_any(hammer2_thread_t *thr, uint32_t flags, int timo)
 			error = tsleep(&thr->flags, PINTERLOCKED,
 				       "h2twait", timo);
 		}
-		if (error == ETIMEDOUT) {
+		/* tsleep() times out with EWOULDBLOCK, not ETIMEDOUT */
+		if (error == EWOULDBLOCK) {
 			error = HAMMER2_ERROR_ETIMEDOUT;
 			break;
 		}

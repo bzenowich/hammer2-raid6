@@ -1138,10 +1138,6 @@ hammer2_ioctl_bulkfree_scan(hammer2_inode_t *ip, void *data)
 	hammer2_ioc_bulkfree_t *bfi = data;
 	hammer2_dev_t	*hmp;
 	hammer2_pfs_t	*pmp;
-	hammer2_chain_t *vchain;
-	int error;
-	int didsnap;
-	int v3;
 
 	pmp = ip->pmp;
 	ip = pmp->iroot;
@@ -1151,14 +1147,50 @@ hammer2_ioctl_bulkfree_scan(hammer2_inode_t *ip, void *data)
 		return (EINVAL);
 	if (bfi == NULL)
 		return (EINVAL);
+	return hammer2_bulkfree_run(hmp, bfi, 0);
+}
+
+/*
+ * One bulkfree pass over hmp: sync every mount of the media, scan a
+ * snapshot (or the live topology on ENOSPC) and reconcile the freemaps.
+ * From the ioctl (auto == 0), or from hmp's bulkfree thread (auto != 0,
+ * auto reclaim): that one does not wait for the lock, since a manual
+ * pass holding it freezes the thread, and the thread does not freeze
+ * itself.
+ */
+int
+hammer2_bulkfree_run(hammer2_dev_t *hmp, hammer2_ioc_bulkfree_t *bfi,
+		     int autorun)
+{
+	hammer2_pfs_t	*pmp;
+	hammer2_chain_t *vchain;
+	int error = 0;
+	int didsnap;
+	int v3;
 
 	/*
 	 * Bulkfree has to be serialized to guarantee at least one sync
 	 * inbetween bulkfrees.
 	 */
-	error = lockmgr(&hmp->bflock, LK_EXCLUSIVE | LK_PCATCH);
+	if (autorun)
+		error = lockmgr(&hmp->bflock, LK_EXCLUSIVE | LK_NOWAIT);
+	else
+		error = lockmgr(&hmp->bflock, LK_EXCLUSIVE | LK_PCATCH);
 	if (error)
 		return error;
+
+	/*
+	 * The bulkfree thread must not sleep for hammer2_mntlk: unmount
+	 * holds it while it waits for the thread to stop.
+	 */
+	if (autorun) {
+		if (lockmgr(&hammer2_mntlk, LK_EXCLUSIVE | LK_NOWAIT)) {
+			lockmgr(&hmp->bflock, LK_RELEASE);
+			return EBUSY;
+		}
+	} else {
+		lockmgr(&hammer2_mntlk, LK_EXCLUSIVE);
+	}
 
 	/*
 	 * v3: start recording stripe allocations before the sync, so a
@@ -1172,7 +1204,6 @@ hammer2_ioctl_bulkfree_scan(hammer2_inode_t *ip, void *data)
 	/*
 	 * Sync all mounts related to the media
 	 */
-	lockmgr(&hammer2_mntlk, LK_EXCLUSIVE);
 	TAILQ_FOREACH(pmp, &hammer2_pfslist, mntentry) {
 		int etmp;
 		int i;
@@ -1217,7 +1248,9 @@ hammer2_ioctl_bulkfree_scan(hammer2_inode_t *ip, void *data)
 	if (didsnap == 0)
 		hammer2_trans_init(hmp->spmp, HAMMER2_TRANS_ISFLUSH);
 
-	if (bfi) {
+	if (autorun) {
+		error = hammer2_bulkfree_pass(hmp, vchain, bfi);
+	} else {
 		hammer2_thr_freeze(&hmp->bfthr);
 		error = hammer2_bulkfree_pass(hmp, vchain, bfi);
 		hammer2_thr_unfreeze(&hmp->bfthr);

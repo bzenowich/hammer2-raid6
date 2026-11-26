@@ -160,6 +160,9 @@ int hammer2_comp_workers = -1;		/* -1: ncpus capped at 4 (set at init) */
 u_int hammer2_comp_depth = 128;	/* > hammer2_flush_pipe (100) */
 u_int hammer2_comp_inflight;
 long hammer2_rz_bf_rows_freed;
+int hammer2_autoreclaim_pct = 25;
+long hammer2_autoreclaim_runs;
+int hammer2_autoreclaim_debug;
 long hammer2_rz_bf_reclaimed;
 long hammer2_rz_bf_rows_live;
 long hammer2_rz_bf_cols_live;
@@ -375,6 +378,15 @@ SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_seal_full, CTLFLAG_RD,
 	   "v3 RAID6: rows sealed by the put that filled them");
 SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_seal_flush, CTLFLAG_RD,
 	   &hammer2_rz_seal_flush, 0, "v3 RAID6: rows sealed by a flush");
+SYSCTL_INT(_vfs_hammer2, OID_AUTO, autoreclaim_pct, CTLFLAG_RW,
+	   &hammer2_autoreclaim_pct, 0,
+	   "v3 RAID6: run bulkfree when the data rows or the metadata zone "
+	   "fall below this % free (0 = off)");
+SYSCTL_INT(_vfs_hammer2, OID_AUTO, autoreclaim_debug, CTLFLAG_RW,
+	   &hammer2_autoreclaim_debug, 0, "v3 RAID6: trace auto reclaim checks");
+SYSCTL_LONG(_vfs_hammer2, OID_AUTO, autoreclaim_runs, CTLFLAG_RD,
+	   &hammer2_autoreclaim_runs, 0,
+	   "v3 RAID6: auto reclaim runs (two bulkfree passes each)");
 SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_bf_rows_freed, CTLFLAG_RD,
 	   &hammer2_rz_bf_rows_freed, 0, "v3 RAID6: rows freed by bulkfree");
 SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_bf_reclaimed, CTLFLAG_RD,
@@ -4235,6 +4247,9 @@ hammer2_vfs_enospace(hammer2_inode_t *ip, off_t bytes, struct ucred *cred)
 
 				hammer2_raid6_space_split(hmp, &dt, &df,
 							  &mt, &mf);
+				if (df < dt / 100 * hammer2_autoreclaim_pct ||
+				    mf < mt / 100 * hammer2_autoreclaim_pct)
+					hammer2_bulkfree_kick(hmp);
 				if (mf < mt / 20)
 					df = 0;
 				if (free_nominal > df)

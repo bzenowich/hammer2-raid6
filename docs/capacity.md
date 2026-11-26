@@ -177,6 +177,35 @@ crash before that leaks the slots until the next two passes.
 The refcount is now in use / not in use: nothing decrements it, so the
 packing count (defect 6) only matters for which value marks a slot used.
 
+### Auto reclaim (2026-11-26)
+
+Without it a volume under overwrites (a VM disk image, a database) fills
+with dead rows and fails with ENOSPC however little it holds: on the Pi,
+random 4k writes to an 8 GB image stopped at 59% `df` until two manual
+passes ran. Waiting for ENOSPC is too late, since the live-topology scan
+frees no rows (above).
+
+Each hmp's bulkfree thread (`bfthr`, idle upstream) now checks every
+10 s and runs two passes (`hammer2_bulkfree_run`, the body of the ioctl)
+when the data rows or the metadata zone are under
+`vfs.hammer2.autoreclaim_pct` free (default 25, 0 = off). The free-space
+check that writes go through (`hammer2_vfs_enospace`) kicks the thread
+when it sees the same, so a run need not wait for the tick. A run that
+gains under 1% holds off the next one for 5 minutes: the volume is really
+that full. Each run logs `auto reclaim: data A -> B free, metadata C -> D
+free`; `vfs.hammer2.autoreclaim_runs` counts them and
+`vfs.hammer2.autoreclaim_debug=1` traces every check.
+
+Locking: the thread takes `bflock` and `hammer2_mntlk` with `LK_NOWAIT`
+and skips the run if either is busy. Unmount holds `hammer2_mntlk` while
+it stops the thread, and a manual bulkfree holds `bflock` while it
+freezes the thread, so the thread must never sleep on either. It does
+not freeze itself.
+
+`hammer2_thr_wait_any()` only gave up on `ETIMEDOUT`, but `tsleep()`
+times out with `EWOULDBLOCK`: the thread's timed wait never returned (the
+upstream thread did nothing on its tick, so nobody noticed). Fixed.
+
 ## Steps
 
 1. Layout fields, mkfs layout, geometry (`num_slots`, `slot_is_data`),

@@ -465,12 +465,96 @@ hammer2_bulkfree_uninit(hammer2_dev_t *hmp)
 	hammer2_thr_delete(&hmp->bfthr);
 }
 
+/*
+ * Auto reclaim (v3 RAID6).  Data rows and metadata blocks are only ever
+ * freed by bulkfree, two passes apart (staged, then freed), so without
+ * it a volume under overwrites (a VM disk image, a database) fills up
+ * and fails with ENOSPC however little it holds.  The bulkfree thread
+ * checks the free space every HAMMER2_AUTORECLAIM_TICK and, when the
+ * data rows or the metadata zone are under vfs.hammer2.autoreclaim_pct
+ * free, runs two passes.  A writer that finds the space low kicks it
+ * (hammer2_bulkfree_kick) so it need not wait for the tick.  A run that
+ * gains next to nothing holds the next one off for
+ * HAMMER2_AUTORECLAIM_BACKOFF: the volume is really that full.
+ */
+#define HAMMER2_AUTORECLAIM_TICK	(hz * 10)
+#define HAMMER2_AUTORECLAIM_BACKOFF	(hz * 300)
+
+static int
+hammer2_autoreclaim_low(hammer2_dev_t *hmp, hammer2_off_t *dfreep,
+			hammer2_off_t *mfreep, hammer2_off_t *onepctp)
+{
+	hammer2_off_t dt, df, mt, mf;
+	int pct = hammer2_autoreclaim_pct;
+
+	if (hammer2_autoreclaim_debug)
+		kprintf("hammer2: autoreclaim: pct %d ronly %d mounts %d "
+			"v3 %d bitmap %d\n", pct, hmp->ronly,
+			hmp->mount_count, hammer2_raid6_v3(hmp),
+			hmp->stripe_bitmap != NULL);
+	if (pct <= 0 || hmp->ronly || hmp->mount_count == 0 ||
+	    !hammer2_raid6_v3(hmp) || hmp->stripe_bitmap == NULL)
+		return 0;
+	hammer2_raid6_space_split(hmp, &dt, &df, &mt, &mf);
+	if (hammer2_autoreclaim_debug)
+		kprintf("hammer2: autoreclaim: data %jd/%jdM metadata "
+			"%jd/%jdM free\n", (intmax_t)(df >> 20),
+			(intmax_t)(dt >> 20), (intmax_t)(mf >> 20),
+			(intmax_t)(mt >> 20));
+	*dfreep = df;
+	*mfreep = mf;
+	*onepctp = (dt + mt) / 100;
+	return (df < dt / 100 * pct || mf < mt / 100 * pct);
+}
+
+void
+hammer2_bulkfree_kick(hammer2_dev_t *hmp)
+{
+	if (hammer2_autoreclaim_pct > 0 && hmp->bfthr.td != NULL &&
+	    (hmp->bfthr.flags & HAMMER2_THREAD_REMASTER) == 0)
+		hammer2_thr_signal(&hmp->bfthr, HAMMER2_THREAD_REMASTER);
+}
+
+static void
+hammer2_autoreclaim(hammer2_dev_t *hmp, int *holdoffp)
+{
+	hammer2_ioc_bulkfree_t bfi;
+	hammer2_off_t df0, mf0, df, mf, onepct;
+	int error = 0;
+	int i;
+
+	if (!hammer2_autoreclaim_low(hmp, &df0, &mf0, &onepct))
+		return;
+	for (i = 0; i < 2; i++) {
+		bzero(&bfi, sizeof(bfi));
+		bfi.size = 8192 * 1024;
+		error = hammer2_bulkfree_run(hmp, &bfi, 1);
+		if (error)
+			break;
+	}
+	if (hammer2_autoreclaim_debug)
+		kprintf("hammer2: autoreclaim: run error %d\n", error);
+	if (error == EBUSY)		/* a manual bulkfree has the lock */
+		return;
+	++hammer2_autoreclaim_runs;
+	hammer2_autoreclaim_low(hmp, &df, &mf, &onepct);
+	kprintf("hammer2: %s: auto reclaim: data %jdM -> %jdM free, "
+		"metadata %jdM -> %jdM free%s\n", hmp->devrepname,
+		(intmax_t)(df0 >> 20), (intmax_t)(df >> 20),
+		(intmax_t)(mf0 >> 20), (intmax_t)(mf >> 20),
+		error ? " (error)" : "");
+	if (error || (df <= df0 + onepct && mf <= mf0 + onepct / 8))
+		*holdoffp = ticks + HAMMER2_AUTORECLAIM_BACKOFF;
+	else
+		*holdoffp = ticks;
+}
+
 static void
 hammer2_bulkfree_thread(void *arg)
 {
 	hammer2_thread_t *thr = arg;
-	hammer2_ioc_bulkfree_t bfi;
 	uint32_t flags;
+	int holdoff = ticks;
 
 	for (;;) {
 		hammer2_thr_wait_any(thr,
@@ -478,10 +562,13 @@ hammer2_bulkfree_thread(void *arg)
 				     HAMMER2_THREAD_FREEZE |
 				     HAMMER2_THREAD_UNFREEZE |
 				     HAMMER2_THREAD_REMASTER,
-				     hz * 60);
+				     HAMMER2_AUTORECLAIM_TICK);
 
 		flags = thr->flags;
 		cpu_ccfence();
+		if (hammer2_autoreclaim_debug)
+			kprintf("hammer2: autoreclaim: tick flags %08x "
+				"holdoff %d\n", flags, (int)(ticks - holdoff));
 		if (flags & HAMMER2_THREAD_STOP)
 			break;
 		if (flags & HAMMER2_THREAD_FREEZE) {
@@ -497,12 +584,10 @@ hammer2_bulkfree_thread(void *arg)
 		}
 		if (flags & HAMMER2_THREAD_FROZEN)
 			continue;
-		if (flags & HAMMER2_THREAD_REMASTER) {
+		if (flags & HAMMER2_THREAD_REMASTER)
 			hammer2_thr_signal2(thr, 0, HAMMER2_THREAD_REMASTER);
-			bzero(&bfi, sizeof(bfi));
-			bfi.size = 8192 * 1024;
-			/* hammer2_bulkfree_pass(thr->hmp, &bfi); */
-		}
+		if ((int)(ticks - holdoff) >= 0)
+			hammer2_autoreclaim(thr->hmp, &holdoff);
 	}
 	thr->td = NULL;
 	hammer2_thr_signal(thr, HAMMER2_THREAD_STOPPED);
