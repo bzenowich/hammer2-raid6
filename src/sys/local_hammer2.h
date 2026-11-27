@@ -2301,6 +2301,7 @@ int  hammer2_raid6_stripe_alloc(hammer2_dev_t *hmp, hammer2_chain_t *chain);
 void hammer2_raid6_bf_begin(hammer2_dev_t *hmp);
 int  hammer2_raid6_bf_mark(hammer2_dev_t *hmp, const hammer2_blockref_t *bref);
 void hammer2_raid6_bf_end(hammer2_dev_t *hmp);
+void hammer2_raid6_discard(hammer2_dev_t *hmp, uint8_t *dmap);
 
 /*
  * hammer2_raid6.c
@@ -2654,6 +2655,13 @@ extern long hammer2_rz_pq_rd_wait;	/* readers that waited for parity */
 extern long hammer2_rz_pq_drain_wait;	/* drains that had to wait */
 extern long hammer2_rz_pq_high;		/* peak rows in flight */
 extern long hammer2_rz_pq_hdr_viol;	/* header with parity in flight */
+extern int hammer2_discard;		/* vfs.hammer2.discard */
+extern int hammer2_discard_rate;
+extern int hammer2_discard_batch;
+extern long hammer2_rz_discard_rows;
+extern long hammer2_rz_discard_cmds;
+extern long hammer2_rz_discard_errors;
+extern long hammer2_rz_discard_skipped;
 extern long hammer2_rz_bf_rows_freed;	/* rows freed by bulkfree, total */
 extern long hammer2_rz_bf_reclaimed;	/* referenced rows found free (must stay 0) */
 extern long hammer2_rz_bf_rows_live;	/* last pass: rows the tree references */

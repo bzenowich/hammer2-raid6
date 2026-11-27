@@ -160,6 +160,13 @@ int hammer2_comp_workers = -1;		/* -1: ncpus capped at 4 (set at init) */
 u_int hammer2_comp_depth = 128;	/* > hammer2_flush_pipe (100) */
 u_int hammer2_comp_inflight;
 long hammer2_rz_bf_rows_freed;
+int hammer2_discard;			/* delete freed rows on the members */
+int hammer2_discard_rate = 2048;	/* rows per second, 0 = no limit */
+int hammer2_discard_batch = 256;	/* rows per delete command */
+long hammer2_rz_discard_rows;
+long hammer2_rz_discard_cmds;
+long hammer2_rz_discard_errors;
+long hammer2_rz_discard_skipped;
 int hammer2_autoreclaim_pct = 25;
 long hammer2_autoreclaim_runs;
 int hammer2_autoreclaim_debug;
@@ -387,6 +394,27 @@ SYSCTL_INT(_vfs_hammer2, OID_AUTO, autoreclaim_debug, CTLFLAG_RW,
 SYSCTL_LONG(_vfs_hammer2, OID_AUTO, autoreclaim_runs, CTLFLAG_RD,
 	   &hammer2_autoreclaim_runs, 0,
 	   "v3 RAID6: auto reclaim runs (two bulkfree passes each)");
+SYSCTL_INT(_vfs_hammer2, OID_AUTO, discard, CTLFLAG_RW,
+	   &hammer2_discard, 0,
+	   "v3 RAID6: after bulkfree, delete (TRIM/UNMAP) the freed rows on "
+	   "every member that supports it");
+SYSCTL_INT(_vfs_hammer2, OID_AUTO, discard_rate, CTLFLAG_RW,
+	   &hammer2_discard_rate, 0,
+	   "v3 RAID6: discard at most this many rows per second (0 = no limit)");
+SYSCTL_INT(_vfs_hammer2, OID_AUTO, discard_batch, CTLFLAG_RW,
+	   &hammer2_discard_batch, 0,
+	   "v3 RAID6: most contiguous rows per delete command");
+SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_discard_rows, CTLFLAG_RD,
+	   &hammer2_rz_discard_rows, 0, "v3 RAID6: freed rows discarded");
+SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_discard_cmds, CTLFLAG_RD,
+	   &hammer2_rz_discard_cmds, 0,
+	   "v3 RAID6: member delete commands completed");
+SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_discard_errors, CTLFLAG_RD,
+	   &hammer2_rz_discard_errors, 0,
+	   "v3 RAID6: member delete commands that failed");
+SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_discard_skipped, CTLFLAG_RD,
+	   &hammer2_rz_discard_skipped, 0,
+	   "v3 RAID6: freed rows not discarded (busy, degraded or stopped)");
 SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_bf_rows_freed, CTLFLAG_RD,
 	   &hammer2_rz_bf_rows_freed, 0, "v3 RAID6: rows freed by bulkfree");
 SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_bf_reclaimed, CTLFLAG_RD,

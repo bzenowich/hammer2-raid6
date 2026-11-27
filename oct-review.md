@@ -1729,3 +1729,101 @@ extra code. All 16 P2/P2c checks passed this time (write-amp 4.3-8.5) and P O W 
 on k52. Open: measure mf_blocks per pass (which inodes/indirect blocks each pass rewrites)
 before trying again; the `write-amp <= 12` limit stays. Side finding from the same branch:
 `deploy.sh` now runs `make depend` (f77e9c7), since the kmod build had no header dependencies.
+
+## 13. Discard of freed rows on RAID6 (2026-11-27)
+
+Goal: give the SSDs behind the members back the space bulkfree frees, so that their
+write throughput does not decay as the array churns (the Pi's 850 EVO / BX500 behind
+JMS578 bridges, which now take SCSI UNMAP: da(4) probes READ CAPACITY(16) LBPME, VPD
+B0/B2 and sends multi-descriptor UNMAPs, fork commit "da: SCSI UNMAP").
+
+### 13.1 Mapping freed rows to member ranges
+
+A v3 row is one `stripe_unit` (64 KB) slot at the same per-disk offset on every
+member, `phys = HAMMER2_ZONE_SEG64 + slot * stripe_unit` (`hammer2_raid6_slot`).
+P sits on member `slot % ndisks`, Q on the next, data columns on the rest
+(`hammer2_raid6_pq`). The space map is per row: bulkfree frees a row only when no
+column of it is live (§11: dead columns stay held until the row's last live column
+dies, no hole reuse). So when a row is freed, every column of it is dead, P and Q
+included, and the member range to delete is `[phys, phys + stripe_unit)` on *every*
+member. The P/Q rotation does not matter. A run of consecutive freed slots maps to
+one contiguous range per member, `[phys(first), phys(first) + run * stripe_unit)`.
+Reserved segments, metadata extents and the space map are never data slots
+(`hammer2_raid6_slot_is_data`), so they never appear in a run and break runs
+naturally. Partly dead rows are not discarded: their P/Q still cover the dead
+columns, and a later reconstruction reads them.
+
+### 13.2 When a row is "truly free and not pending"
+
+- Freed by the second stage of a pass (`stripe_bf_staged` set, unreferenced by two
+  consecutive complete scans, not allocated during either, not open). Incomplete
+  scans free nothing.
+- Not handed out again before the delete completes. Freed rows stay **set** in
+  `stripe_bitmap` and are only collected in a temporary `dmap`; the bits are cleared
+  (with `sm_touch` and `rz_free_epoch++`) only after the run's deletes completed on
+  every member. A delete racing a new allocation of the same row would destroy the
+  new data; holding the bit makes that impossible.
+- No parity writes still in flight for the row (`hammer2_pq_wait_slot` per slot).
+- No delayed write cached on any member for the row (`findblk(FINDBLK_TEST)`,
+  `B_DELWRI`): such a run is released without a delete. Clean cached buffers are
+  harmless: a reused row is written whole from memory (data, zeroed unused columns,
+  P/Q), never read-modify-written from the media.
+- A scrub repair takes `rebuild_lk` exclusive; the discard holds it shared per run.
+- Not on a degraded array: with a failed or rebuilding member (`raid_nfailed`,
+  `rebuild_active`) the pass frees rows as before and deletes nothing.
+
+### 13.3 Mechanism
+
+`hammer2_raid6_bf_end()` (end of a bulkfree pass, `bflock` held, so no other pass
+runs) collects the freed rows in `dmap` when `vfs.hammer2.discard=1`, then calls
+`hammer2_raid6_discard()`:
+
+1. Per member, a capability query: a zero-length `DAIOCTRIM` answers 0 from da(4)
+   with a delete method, EOPNOTSUPP without one, ENOTTY from every other driver.
+   Only members answering 0 get deletes. This matters: `virtio_blk` asserts on
+   `BUF_CMD_FREEBLKS`, and dm-crypt members are left alone.
+2. Walk `dmap` in runs of at most `vfs.hammer2.discard_batch` rows (default 256 =
+   16 MB per member, one UNMAP descriptor each on the JMS578, max 0x7fff80 blocks).
+3. Per run: one `BUF_CMD_FREEBLKS` pbuf per member, issued in parallel through the
+   member's slice vnode (`vn_strategy`, so `dscheck` bounds and translates it), then
+   all waited for. EOPNOTSUPP turns that member off for the rest of the pass.
+4. Release the run's rows to the allocator.
+5. Rate limit: sleep `run * hz / vfs.hammer2.discard_rate` ticks (default 2048
+   rows/s = 128 MB/s per member), so a large free does not starve foreground I/O.
+   da(4) keeps one delete in flight per disk, which keeps the bridge's small
+   data-out transfers (UNMAP parameter lists, <= 4 KB) out of the UAS write stream.
+
+Counters: `vfs.hammer2.rz_discard_rows`, `rz_discard_cmds`, `rz_discard_errors`,
+`rz_discard_skipped`; the pass logs `hammer2: v3 discard: N rows on M members ...`.
+Default off.
+
+Costs and limits: the freed space reaches the allocator only as the deletes finish
+(seconds per GB at the default rate), and the pass holds `bflock` meanwhile, so an
+unmount during a large discard waits for it (the discard stops early on
+`raid_abort` only). A crash in the middle leaks nothing permanently: the held rows
+are still in use in the on-disk space map, and the next two passes free them again
+(they are unreferenced), this time with a delete. The `dmap` is memory only.
+
+### 13.4 Tested (Pi kernel #17, 2026-11-27)
+
+Scratch 4-way array on da0s9-da3s9 (16 GB s9 slices, JMS578 UAS bridges reporting
+UNMAP, 8388480 blocks and 63 descriptors per command), with
+`dfly/tools/kerntest/pidiscard.sh`: a 256 MB keep file plus 3 GB of churn written
+with blkpat (it compresses: df showed 1671 MB used), the churn deleted, then two
+bulkfree passes with `discard=1`:
+
+- pass 1 only staged (0 rows discarded); pass 2 discarded 12288 rows (64 KB each,
+  768 MB per member), 192 FREEBLKS commands (48 per member = 12288 / batch 256),
+  0 errors, 0 rows skipped, both passes together took 6 s. Each member's
+  `kern.cam.da.N.delete_cmds` went up by 48 and `delete_blocks` by 1572864 on
+  every member, so P and Q columns were discarded as well as data. df dropped from
+  1671 MB to 129 MB used.
+- After a remount the keep file verified. 2 GB of new files written into the
+  discarded space verified after another remount, and `raid scrub` was clean
+  (36864 brefs, 0 bad, 0 unrepairable).
+- No UAS resets or CAM errors during the run.
+
+Not yet tested: discard while the array is degraded or rebuilding (by design it
+skips the pass, falling back to a plain free), deletes racing heavy foreground
+writes to the same array, and the default rate limit on a large (multi-GB) free.
+The live array keeps `discard=0` until those are covered.

@@ -50,6 +50,8 @@
 #include "hammer2.h"
 #include "hammer2_raid6.h"
 
+#include <bus/cam/scsi/scsi_daio.h>
+
 extern int hammer2_j2_allow_rollback;
 extern int hammer2_quorum_force;
 extern int hammer2_j2_rollback_max;
@@ -3609,6 +3611,8 @@ hammer2_raid6_bf_end(hammer2_dev_t *hmp)
 	long nfixed = 0;
 	long nrows = 0;
 	long ncols = 0;
+	long nheld = 0;
+	uint8_t *dmap = NULL;
 
 	if (hmp->stripe_bf_complete == 0) {
 		hammer2_spin_ex(&hmp->stripe_bitmap_spin);
@@ -3618,6 +3622,16 @@ hammer2_raid6_bf_end(hammer2_dev_t *hmp)
 			"space map unchanged\n");
 		return;
 	}
+
+	/*
+	 * Discard (vfs.hammer2.discard): rows this pass frees stay
+	 * allocated in the map, marked in dmap, until their deletes are
+	 * done; see hammer2_raid6_discard().
+	 */
+	if (hammer2_discard && hmp->raid_nfailed == 0 &&
+	    hmp->rebuild_active == 0 && hmp->ronly == 0)
+		dmap = kmalloc(hmp->stripe_bitmap_size, M_HAMMER2,
+			       M_WAITOK | M_ZERO);
 
 	for (base = 0; base < nslots; base += HAMMER2_SM_PAGE_SLOTS) {
 		end = base + HAMMER2_SM_PAGE_SLOTS;
@@ -3658,10 +3672,15 @@ hammer2_raid6_bf_end(hammer2_dev_t *hmp)
 				continue;
 			}
 			if (isset(hmp->stripe_bf_staged, slot)) {
-				clrbit(hmp->stripe_bitmap, slot);
-				hmp->rz_free_epoch++;
 				clrbit(hmp->stripe_bf_staged, slot);
-				hammer2_raid6_sm_touch(hmp, slot);
+				if (dmap && hammer2_raid6_slot_is_data(hmp, slot)) {
+					setbit(dmap, slot);
+					++nheld;
+				} else {
+					clrbit(hmp->stripe_bitmap, slot);
+					hmp->rz_free_epoch++;
+					hammer2_raid6_sm_touch(hmp, slot);
+				}
 				++nfreed;
 			} else {
 				setbit(hmp->stripe_bf_staged, slot);
@@ -3691,4 +3710,184 @@ hammer2_raid6_bf_end(hammer2_dev_t *hmp)
 		"%ld reclaimed; %ld rows live, %ld columns live, "
 		"%ld dead\n", nfreed, nstaged, nfixed, nrows, ncols,
 		hammer2_rz_bf_cols_dead);
+	if (dmap) {
+		if (nheld)
+			hammer2_raid6_discard(hmp, dmap);
+		kfree(dmap, M_HAMMER2);
+	}
+}
+
+/*
+ * Return 1 if member d takes deletes.  A zero-length DAIOCTRIM is the
+ * query: da(4) answers 0 when it has a delete method (UNMAP or ATA
+ * TRIM), EOPNOTSUPP when not, and other drivers ENOTTY.  Only da(4) is
+ * asked to delete, so a driver that does not handle BUF_CMD_FREEBLKS
+ * (virtio_blk asserts on it) never sees one.
+ */
+static int
+hammer2_raid6_discard_ok(hammer2_dev_t *hmp, int d)
+{
+	off_t del[2] = { 0, 0 };
+	struct vnode *devvp;
+
+	if (hmp->raid_failed[d] || !hammer2_raid6_disk_writable(hmp, d) ||
+	    hmp->volumes[d].dev == NULL ||
+	    (devvp = hmp->volumes[d].dev->devvp) == NULL)
+		return 0;
+	return (VOP_IOCTL(devvp, DAIOCTRIM, (void *)del, 0, curthread->td_ucred,
+			  NULL) == 0);
+}
+
+/*
+ * Return 1 if a member has a delayed write cached for one of the rows
+ * [phys, phys + n * su): something still means to write there, so the
+ * rows are not discarded.  A clean cached buffer is harmless: a reused
+ * row is written whole (data, zeroed unused columns, P/Q) from memory.
+ */
+static int
+hammer2_raid6_discard_busy(hammer2_dev_t *hmp, hammer2_off_t phys,
+			   uint64_t n)
+{
+	uint64_t su = hmp->raid_config.stripe_unit;
+	struct buf *bp;
+	uint64_t i;
+	int d;
+
+	for (d = 0; d < hmp->raid_config.ndisks; d++) {
+		if (hmp->volumes[d].dev == NULL ||
+		    hmp->volumes[d].dev->devvp == NULL)
+			continue;
+		for (i = 0; i < n; i++) {
+			bp = findblk(hmp->volumes[d].dev->devvp,
+				     phys + i * su, FINDBLK_TEST);
+			if (bp && (bp->b_flags & B_DELWRI))
+				return 1;
+		}
+	}
+	return 0;
+}
+
+/*
+ * Delete the rows a bulkfree pass just freed (dmap) on every member,
+ * then hand them to the allocator.  Design: oct-review.md section 13.
+ *
+ * A row is one stripe_unit at the same offset on every member: its P, Q
+ * and data columns.  Once the whole row is free nothing in any column is
+ * needed, so the member range of a run of free rows is simply
+ * [phys, phys + run * su) on each disk, whatever the P/Q rotation.
+ * Reserved and metadata areas are never data slots, so they break runs.
+ *
+ * The rows stay set in the stripe bitmap until their deletes have
+ * completed, so the allocator cannot hand one out while a delete for it
+ * is in flight (which would destroy the new data).  Called with bflock
+ * held at the end of a pass, so no other pass runs.  Rows that cannot
+ * be deleted (a member failed or is rebuilding, unmount, the sysctl
+ * turned off, a delayed write still cached) are released without a
+ * delete.  Rate limited by vfs.hammer2.discard_rate.
+ */
+void
+hammer2_raid6_discard(hammer2_dev_t *hmp, uint8_t *dmap)
+{
+	uint64_t su = hmp->raid_config.stripe_unit;
+	uint64_t nslots = hmp->stripe_num_slots;
+	int ndisks = hmp->raid_config.ndisks;
+	struct buf *bps[HAMMER2_MAX_VOLUMES];
+	int can[HAMMER2_MAX_VOLUMES];
+	hammer2_off_t phys;
+	uint64_t slot, run, i, batch;
+	long nrows = 0, ncmds = 0, nerr = 0, nskip = 0;
+	int d, go, nmem = 0, nmem0;
+
+	for (d = 0; d < ndisks; d++) {
+		can[d] = hammer2_raid6_discard_ok(hmp, d);
+		nmem += can[d];
+	}
+	nmem0 = nmem;
+	batch = hammer2_discard_batch > 0 ? hammer2_discard_batch : 1;
+	if (batch * su > 0x40000000)		/* b_bcount is an int */
+		batch = 0x40000000 / su;
+
+	for (slot = 0; slot < nslots; slot += run) {
+		run = 1;
+		if (isclr(dmap, slot))
+			continue;
+		while (slot + run < nslots && run < batch &&
+		       isset(dmap, slot + run))
+			run++;
+		phys = HAMMER2_ZONE_SEG64 + slot * su;
+
+		go = (nmem > 0 && hammer2_discard && hmp->raid_abort == 0 &&
+		      hmp->raid_nfailed == 0 && hmp->rebuild_active == 0);
+		if (go) {
+			for (i = 0; i < run; i++)
+				hammer2_pq_wait_slot(hmp, phys + i * su);
+			/* keeps a scrub repair (exclusive) out meanwhile */
+			lockmgr(&hmp->rebuild_lk, LK_SHARED);
+			if (hammer2_raid6_discard_busy(hmp, phys, run)) {
+				lockmgr(&hmp->rebuild_lk, LK_RELEASE);
+				go = 0;
+			}
+		}
+		if (go) {
+			for (d = 0; d < ndisks; d++) {
+				struct buf *bp;
+
+				bps[d] = NULL;
+				if (!can[d])
+					continue;
+				bp = getpbuf(NULL);
+				bp->b_cmd = BUF_CMD_FREEBLKS;
+				bp->b_bio1.bio_offset = phys;
+				bp->b_bcount = (int)(run * su);
+				bp->b_bio1.bio_flags |= BIO_SYNC;
+				bp->b_bio1.bio_done = biodone_sync;
+				bps[d] = bp;
+				vn_strategy(hmp->volumes[d].dev->devvp,
+					    &bp->b_bio1);
+			}
+			for (d = 0; d < ndisks; d++) {
+				struct buf *bp = bps[d];
+
+				if (bp == NULL)
+					continue;
+				biowait(&bp->b_bio1, "h2disc");
+				if (bp->b_flags & B_ERROR) {
+					++nerr;
+					if (bp->b_error == EOPNOTSUPP) {
+						can[d] = 0;
+						--nmem;
+					}
+				} else {
+					++ncmds;
+				}
+				relpbuf(bp, NULL);
+			}
+			lockmgr(&hmp->rebuild_lk, LK_RELEASE);
+			nrows += run;
+		} else {
+			nskip += run;
+		}
+
+		hammer2_spin_ex(&hmp->stripe_bitmap_spin);
+		for (i = 0; i < run; i++) {
+			clrbit(hmp->stripe_bitmap, slot + i);
+			hammer2_raid6_sm_touch(hmp, slot + i);
+		}
+		hmp->rz_free_epoch++;
+		hammer2_spin_unex(&hmp->stripe_bitmap_spin);
+
+		if (go && hammer2_discard_rate > 0) {
+			int ticks = (int)(run * hz / hammer2_discard_rate);
+
+			if (ticks > 0)
+				tsleep(&hmp->raid_abort, 0, "h2drate", ticks);
+		}
+	}
+	hammer2_rz_discard_rows += nrows;
+	hammer2_rz_discard_cmds += ncmds;
+	hammer2_rz_discard_errors += nerr;
+	hammer2_rz_discard_skipped += nskip;
+	kprintf("hammer2: v3 discard: %ld rows on %d members, %ld commands, "
+		"%ld errors, %ld rows skipped\n", nrows, nmem0, ncmds, nerr,
+		nskip);
 }
