@@ -41,7 +41,13 @@ mkdir -p run logs images iso
 # also the reason host-run.sh exists: run QEMU out on the host where the device
 # works, and drive it from the box over unix sockets.
 h2_accel_args() {
-    ACCEL_ARGS=(-enable-kvm -cpu host)
+    # +invtsc lets DragonFly trust the TSC as its cputimer. Without it the
+    # guest times itself with the HPET, which QEMU emulates in userspace, and
+    # an idle guest costs ~25% of a host core. QEMU blocks savevm/migration
+    # with invtsc, so set H2_INVTSC=0 (and restart host-run.sh) for snapshots.
+    local cpu=host,+invtsc
+    [ "${H2_INVTSC:-1}" = 0 ] && cpu=host
+    ACCEL_ARGS=(-enable-kvm -cpu "$cpu")
     if [ ! -c /dev/kvm ] || [ ! -w /dev/kvm ]; then
         echo "qemu-machine: no usable /dev/kvm, falling back to TCG (slow)" >&2
         ACCEL_ARGS=(-accel "tcg,thread=multi" -cpu qemu64)
