@@ -627,27 +627,22 @@ hammer2_bwrite_wait(struct buf *bp)
 }
 
 /*
- * RAIDZ2-native (v3) parity write: compute P and Q from scratch over a
- * row of data columns and write all parity columns.
+ * RAIDZ2-native (v3) parity write: write a row's P and Q columns.
  *
- * Each row at per-disk offset phys_off can hold up to ndata independent
- * data columns (one per data-eligible disk).  Multi-column rows are 6C
- * packing; today's allocator gives one column per row so cols[]/ncols
- * is typically {single col, 1} but the API takes the row as a whole.
+ * The open row has folded each data column into p_src/q_src as it
+ * arrived (S3, hammer2_raid6_open_row_fold), so this only copies them
+ * into the parity buffers.  NULL means zero (no column was folded).
  *
- * COW invariant: a row is written exactly once, in one TXG.  All cols
- * that aren't in the cols[] array are zero on disk (slot just
- * allocated), so P/Q computed over `cols + zeros` is correct without
- * any prior reads.  No RMW.
+ * COW invariant: a row is written exactly once, in one TXG.  Data
+ * columns no chain reserved are zero-written by the caller, so P/Q over
+ * the folded columns match the media.  No RMW.
  *
  * phys_off is the per-disk physical column offset for this row (same
- * on every disk).  Each col carries (disk_idx, data, bytes).  bytes
- * must equal stripe_unit for every column.
+ * on every disk); bytes must equal stripe_unit.
  *
  * Writes P and Q synchronously (bwrite); a past attempt at bawrite
  * here deadlocked the buffer cache under virtio-blk load (accumulation
- * outran completions).  Async P/Q is a follow-up perf task gated on
- * runningbufspace throttling.
+ * outran completions).
  *
  * A failed P or Q write goes to hammer2_raid6_write_failed(), which
  * auto-fails that member.  Returns 0 if the row is written or degraded
@@ -659,94 +654,69 @@ hammer2_bwrite_wait(struct buf *bp)
  * returned.
  */
 int
-hammer2_io_raid6_write_row(hammer2_dev_t *hmp, hammer2_off_t phys_off,
-			   const hammer2_row_col_t *cols, int ncols,
-			   size_t bytes, struct hammer2_pq_ent *pe)
+hammer2_io_raid6_write_pq(hammer2_dev_t *hmp, hammer2_off_t phys_off,
+			  const void *p_src, const void *q_src,
+			  size_t bytes, struct hammer2_pq_ent *pe)
 {
 	hammer2_raid_config_t *rc = &hmp->raid_config;
 	int ndisks = rc->ndisks;
-	int ndata = rc->ndata;
 	uint64_t stripe_unit = rc->stripe_unit;
 	uint64_t stripe_slot;
 	int p_disk, q_disk;
 	hammer2_volume_t *vol;
 	struct buf *pbp = NULL, *qbp = NULL;
 	uint8_t *p_mem = NULL, *q_mem = NULL;
-	uint8_t *p_dst = NULL;
-	uint8_t *q_dst = NULL;
 	struct timespec ts0, ts1;
 	int error = 0;
-	int c;
 
 	KKASSERT(hmp->raid_type == HAMMER2_RAID_TYPE_RAID6);
 	KKASSERT(bytes == (size_t)stripe_unit);
-	KKASSERT(ncols >= 1 && ncols <= ndata);
 
 	stripe_slot = hammer2_raid6_slot(phys_off, stripe_unit);
 	hammer2_raid6_pq(stripe_slot, ndisks, &p_disk, &q_disk);
 
 	/*
-	 * Allocate the P column buffer up-front and accumulate XOR into it.
-	 * Skip the disk entirely if it's failed.  A disk being rebuilt
-	 * gets its column through a private buffer and a non-blocking
-	 * write (the caller holds rebuild_lk; see seal_row).
+	 * Skip a failed parity disk entirely.  A disk being rebuilt gets
+	 * its column through a private buffer and a non-blocking write
+	 * (the caller holds rebuild_lk; see row_io).
 	 */
 	if (hammer2_raid6_disk_writable(hmp, p_disk) &&
 	    hmp->raid_failed[p_disk]) {
-		p_mem = kmalloc(stripe_unit, M_HAMMER2, M_WAITOK | M_ZERO);
-		p_dst = p_mem;
+		p_mem = kmalloc(stripe_unit, M_HAMMER2, M_WAITOK);
+		if (p_src)
+			bcopy(p_src, p_mem, stripe_unit);
+		else
+			bzero(p_mem, stripe_unit);
 	} else if (!hmp->raid_failed[p_disk]) {
 		vol = &hmp->volumes[p_disk];
 		pbp = getblk(vol->dev->devvp, phys_off,
 			     stripe_unit, GETBLK_KVABIO, 0);
 		if (pbp) {
 			bkvasync(pbp);
-			bzero(pbp->b_data, stripe_unit);
-			p_dst = (uint8_t *)pbp->b_data;
+			if (p_src)
+				bcopy(p_src, pbp->b_data, stripe_unit);
+			else
+				bzero(pbp->b_data, stripe_unit);
 		}
 	}
 
 	if (hammer2_raid6_disk_writable(hmp, q_disk) &&
 	    hmp->raid_failed[q_disk]) {
-		q_mem = kmalloc(stripe_unit, M_HAMMER2, M_WAITOK | M_ZERO);
-		q_dst = q_mem;
+		q_mem = kmalloc(stripe_unit, M_HAMMER2, M_WAITOK);
+		if (q_src)
+			bcopy(q_src, q_mem, stripe_unit);
+		else
+			bzero(q_mem, stripe_unit);
 	} else if (!hmp->raid_failed[q_disk]) {
 		vol = &hmp->volumes[q_disk];
 		qbp = getblk(vol->dev->devvp, phys_off,
 			     stripe_unit, GETBLK_KVABIO, 0);
 		if (qbp) {
 			bkvasync(qbp);
-			bzero(qbp->b_data, stripe_unit);
-			q_dst = (uint8_t *)qbp->b_data;
-		}
-	}
-
-	/*
-	 * Walk the cols[] array, accumulating P and Q.
-	 * P[i] ^= col[i];   Q[i] ^= gf_mul(2^my_col, col[i])
-	 * Unwritten data columns are implicitly zero in memory.  The
-	 * caller (hammer2_raid6_seal_row_locked_to_unlocked) is
-	 * responsible for zero-writing the disk locations of any
-	 * truly-unused data cols *before* calling write_row, so parity
-	 * reconstruction over the on-disk bytes agrees with the
-	 * zero-padded math here.  See docs/DEVELOPER.md §6.
-	 */
-	for (c = 0; c < ncols; c++) {
-		const hammer2_row_col_t *col = &cols[c];
-		uint8_t *src = (uint8_t *)col->data;
-		int my_col;
-
-		KKASSERT(col->disk_idx != p_disk &&
-			 col->disk_idx != q_disk);
-
-		my_col = hammer2_raid6_lcol(col->disk_idx, p_disk, q_disk,
-					    ndata);
-
-		if (p_dst)
-			hammer2_raid6_xor(p_dst, src, stripe_unit);
-		if (q_dst) {
-			hammer2_raid6_mul(q_dst, src, stripe_unit,
-					  hammer2_gf_exp[my_col % 255], 1);
+			if (q_src)
+				bcopy(q_src, qbp->b_data, stripe_unit);
+			else
+				bzero(qbp->b_data, stripe_unit);
 		}
 	}
 

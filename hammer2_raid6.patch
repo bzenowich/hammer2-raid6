@@ -1615,18 +1615,19 @@ index 9c5abb1..45e7278 100644
  SRCS+=  hammer2_zlib_inffast.c hammer2_zlib_inflate.c
  SRCS+=  hammer2_zlib_inftrees.c hammer2_zlib_trees.c
 diff --git a/sys/vfs/hammer2/hammer2.h b/sys/vfs/hammer2/hammer2.h
-index a29c729..f01f6b5 100644
+index a29c729..4706add 100644
 --- a/sys/vfs/hammer2/hammer2.h
 +++ b/sys/vfs/hammer2/hammer2.h
-@@ -75,6 +75,7 @@
+@@ -75,6 +75,8 @@
  #endif
  #include <sys/diskslice.h>
  #include <sys/tree.h>
 +#define HAMMER2_ROWPOOL_MAX	4	/* scratch sets kept per mount */
++#define HAMMER2_ACCPOOL_MAX	128	/* P/Q accumulators kept per mount */
  #include <sys/malloc.h>
  #include <sys/mount.h>
  #include <sys/vnode.h>
-@@ -92,6 +93,7 @@
+@@ -92,6 +94,7 @@
  #include <sys/file.h>
  #include <sys/filio.h>
  #include <sys/objcache.h>
@@ -1634,7 +1635,7 @@ index a29c729..f01f6b5 100644
  
  #ifdef _KERNEL
  #include <sys/signal2.h>
-@@ -279,10 +281,10 @@ struct hammer2_io {
+@@ -279,10 +282,10 @@ struct hammer2_io {
  	int		btype;		/* approximate BREF_TYPE_* */
  	int		ticks;
  	int		error;
@@ -1647,7 +1648,7 @@ index a29c729..f01f6b5 100644
  #endif
  	uint64_t	dedup_valid;	/* valid for dedup operation */
  	uint64_t	dedup_alloc;	/* allocated / de-dupable */
-@@ -382,7 +384,7 @@ RB_PROTOTYPE(hammer2_chain_tree, hammer2_chain, rbnode, hammer2_chain_cmp);
+@@ -382,7 +385,7 @@ RB_PROTOTYPE(hammer2_chain_tree, hammer2_chain, rbnode, hammer2_chain_cmp);
  #define HAMMER2_CHAIN_NOTTESTED		0x00000080	/* crc not generated */
  #define HAMMER2_CHAIN_TESTEDGOOD	0x00000100	/* crc tested good */
  #define HAMMER2_CHAIN_ONFLUSH		0x00000200	/* on a flush list */
@@ -1656,7 +1657,7 @@ index a29c729..f01f6b5 100644
  #define HAMMER2_CHAIN_VOLUMESYNC	0x00000800	/* needs volume sync */
  #define HAMMER2_CHAIN_UNUSED1000	0x00001000
  #define HAMMER2_CHAIN_COUNTEDBREFS	0x00002000	/* block table stats */
-@@ -924,6 +926,7 @@ struct hammer2_xop_strategy {
+@@ -924,6 +927,7 @@ struct hammer2_xop_strategy {
  	int			finished;
  	hammer2_mtx_t		lock;
  	struct bio		*bio;
@@ -1664,7 +1665,7 @@ index a29c729..f01f6b5 100644
  };
  
  struct hammer2_xop_readdir {
-@@ -1122,6 +1125,83 @@ typedef struct hammer2_volume hammer2_volume_t;
+@@ -1122,6 +1126,98 @@ typedef struct hammer2_volume hammer2_volume_t;
   * many PFSs and those PFSs might combine together in various ways to form
   * the set of available clusters.
   */
@@ -1674,11 +1675,18 @@ index a29c729..f01f6b5 100644
 + * hmp->open_rows TAILQ; entries are kmalloc'd at register and
 + * kfree'd at seal.
 + *
-+ * col_data[disk_idx] is the kmalloc'd byte buffer of that column's
-+ * data; ownership passes from putblk's raid6_data via
-+ * hammer2_raid6_open_row_add_data().  NULL until the chain
-+ * putblk's; alloc_mask bit set means the slot is reserved but
-+ * col_data may still be NULL until the chain flushes.
++ * The row keeps only its P and Q (S3, oct-review.md section 5): putblk
++ * folds each column into p_acc/q_acc from the buffer it is about to
++ * write (hammer2_raid6_open_row_fold), so no copy of a data column is
++ * held until the seal.  alloc_mask bit set means the slot is reserved;
++ * put_mask, the put has started (the column is "arrived" for
++ * hammer2_raid6_col_arrived); done_mask, the column is folded and its
++ * buffer disposed.  The row is complete when done_mask covers
++ * alloc_mask.  zero_mask columns were released (never put): zero on
++ * disk and in P/Q.  drop_data[] holds a copy only of a column putblk
++ * did not write (its disk had failed), for row_io to write if the disk
++ * takes writes again.  refold: a column was put twice, so p_acc/q_acc
++ * are stale and the seal recomputes them from the columns.
 + *
 + * gen is hmp->rz_gen when the row was registered.  The flush advances
 + * rz_gen, which closes every older row to new reservations, then waits
@@ -1735,10 +1743,18 @@ index a29c729..f01f6b5 100644
 +	int		n_alloc;	/* popcount(alloc_mask) */
 +	int		ndata;		/* cached rc->ndata */
 +	size_t		bytes;		/* cached stripe_unit */
-+	uint32_t	dropped_mask;	/* cols putblk did not write (disk failed) */
 +	uint32_t	gen;		/* hmp->rz_gen at registration */
 +	uint32_t	sub_mask;	/* columns managed as sub-columns */
-+	void		*col_data[HAMMER2_MAX_VOLUMES];
++	uint32_t	put_mask;	/* puts started (arrived) */
++	uint32_t	done_mask;	/* folded and disposed */
++	uint32_t	zero_mask;	/* released: zero, nothing folded */
++	int		nfolded;	/* columns in p_acc/q_acc */
++	int		folding;	/* a put is folding into p_acc/q_acc */
++	int		fold_waiters;
++	int		refold;		/* recompute P/Q at the seal */
++	void		*p_acc;		/* P so far; NULL until the first fold */
++	void		*q_acc;		/* Q so far */
++	void		*drop_data[HAMMER2_MAX_VOLUMES]; /* dropped columns */
 +	struct hammer2_subcol *sub[HAMMER2_MAX_VOLUMES]; /* open ones */
 +};
 +
@@ -1748,7 +1764,7 @@ index a29c729..f01f6b5 100644
  struct hammer2_dev {
  	struct vnode	*devvp;		/* device vnode for root volume */
  	int		ronly;		/* read-only mount */
-@@ -1158,6 +1238,232 @@ struct hammer2_dev {
+@@ -1158,6 +1254,233 @@ struct hammer2_dev {
  
  	hammer2_devvp_list_t devvpl;	/* list of device vnodes including *devvp */
  	hammer2_volume_t volumes[HAMMER2_MAX_VOLUMES]; /* list of volumes */
@@ -1809,13 +1825,12 @@ index a29c729..f01f6b5 100644
 +	 * partially-filled rows in flight.  Earlier fixed-array
 +	 * versions forced a seal of incomplete rows when the array
 +	 * filled, which clobbered parity for any chain whose putblk
-+	 * arrived after the seal (see commit history; the
-+	 * hammer2_raid6_open_row_add_data fallback path documents the
-+	 * bug).
++	 * arrived after the seal (see commit history).
 +	 *
-+	 * Peak memory per hmp is (in-flight rows) × ndata × stripe_unit
-+	 * for col_data buffers, briefly at TXG flush.  Row metadata
-+	 * itself is ~160 bytes per entry.
++	 * Peak memory per hmp is (in-flight rows) × 2 × stripe_unit
++	 * for the P/Q accumulators (S3).  Row metadata itself is under
++	 * 1 KB per entry.  accpool keeps freed accumulators for reuse
++	 * (vfs.hammer2.rz_acc_pool of them), under stripe_bitmap_spin.
 +	 */
 +	TAILQ_HEAD(, hammer2_open_row) open_rows;	/* by registration (so by gen) */
 +	TAILQ_HEAD(, hammer2_open_row) open_rows_pack;	/* current gen, can take a column */
@@ -1828,6 +1843,8 @@ index a29c729..f01f6b5 100644
 +	volatile int	rz_sealing;		/* rows unlinked, not yet written */
 +	volatile uint64_t rz_free_epoch;	/* bumped when bulkfree frees a row */
 +	struct hammer2_subcol *sc_open;		/* the open sub-column, if any */
++	void		*accpool[HAMMER2_ACCPOOL_MAX];
++	int		accpool_n;
 +
 +	/*
 +	 * Async seal (oct-review P3 phase 2): rows whose P/Q/zero-column
@@ -1981,7 +1998,7 @@ index a29c729..f01f6b5 100644
  };
  
  typedef struct hammer2_dev hammer2_dev_t;
-@@ -1289,6 +1595,20 @@ MPTOPMP(struct mount *mp)
+@@ -1289,6 +1612,20 @@ MPTOPMP(struct mount *mp)
  #define HAMMER2_DEDUP_FRAG      (HAMMER2_PBUFSIZE / 64)
  #define HAMMER2_DEDUP_FRAGRADIX (HAMMER2_PBUFRADIX - 6)
  
@@ -2002,7 +2019,7 @@ index a29c729..f01f6b5 100644
  static __inline
  uint64_t
  hammer2_dedup_mask(hammer2_io_t *dio, hammer2_off_t data_off, u_int bytes)
-@@ -1297,8 +1617,7 @@ hammer2_dedup_mask(hammer2_io_t *dio, hammer2_off_t data_off, u_int bytes)
+@@ -1297,8 +1634,7 @@ hammer2_dedup_mask(hammer2_io_t *dio, hammer2_off_t data_off, u_int bytes)
  	int bits;
  	uint64_t mask;
  
@@ -2012,7 +2029,7 @@ index a29c729..f01f6b5 100644
  	bits = (int)((bytes + (HAMMER2_DEDUP_FRAG - 1)) >>
  	       HAMMER2_DEDUP_FRAGRADIX);
  	if (bbeg + bits == 64)
-@@ -1414,7 +1733,10 @@ extern int hammer2_xop_xbase;
+@@ -1414,7 +1750,10 @@ extern int hammer2_xop_xbase;
  extern int hammer2_xop_mod;
  extern long hammer2_debug_inode;
  extern int hammer2_cluster_meta_read;
@@ -2023,7 +2040,15 @@ index a29c729..f01f6b5 100644
  extern int hammer2_cluster_write;
  extern int hammer2_dedup_enable;
  extern int hammer2_always_compress;
-@@ -1642,15 +1964,21 @@ void hammer2_io_dedup_delete(hammer2_dev_t *hmp, uint8_t btype,
+@@ -1423,6 +1762,7 @@ extern int hammer2_dio_count;
+ extern int hammer2_dio_limit;
+ extern int hammer2_bulkfree_tps;
+ extern int hammer2_spread_workers;
++extern int hammer2_spread_strategy;
+ extern int hammer2_limit_saved_depth;
+ extern long hammer2_chain_allocs;
+ extern long hammer2_limit_saved_chains;
+@@ -1642,15 +1982,21 @@ void hammer2_io_dedup_delete(hammer2_dev_t *hmp, uint8_t btype,
  void hammer2_io_dedup_assert(hammer2_dev_t *hmp, hammer2_off_t data_off,
  				u_int bytes);
  int hammer2_io_new(hammer2_dev_t *hmp, int btype, off_t lbase, int lsize,
@@ -2049,7 +2074,7 @@ index a29c729..f01f6b5 100644
  hammer2_io_t *_hammer2_io_getquick(hammer2_dev_t *hmp, off_t lbase,
  				int lsize HAMMER2_IO_DEBUG_ARGS);
  void _hammer2_io_putblk(hammer2_io_t **diop HAMMER2_IO_DEBUG_ARGS);
-@@ -1663,8 +1991,8 @@ void _hammer2_io_ref(hammer2_io_t *dio HAMMER2_IO_DEBUG_ARGS);
+@@ -1663,8 +2009,8 @@ void _hammer2_io_ref(hammer2_io_t *dio HAMMER2_IO_DEBUG_ARGS);
  
  #ifndef HAMMER2_IO_DEBUG
  
@@ -2060,7 +2085,7 @@ index a29c729..f01f6b5 100644
  #define hammer2_io_getquick(hmp, lbase, lsize)				\
  	_hammer2_io_getquick((hmp), (lbase), (lsize))
  #define hammer2_io_putblk(diop)						\
-@@ -1682,13 +2010,13 @@ void _hammer2_io_ref(hammer2_io_t *dio HAMMER2_IO_DEBUG_ARGS);
+@@ -1682,13 +2028,13 @@ void _hammer2_io_ref(hammer2_io_t *dio HAMMER2_IO_DEBUG_ARGS);
  #define hammer2_io_ref(dio)						\
  	_hammer2_io_ref((dio))
  
@@ -2078,7 +2103,7 @@ index a29c729..f01f6b5 100644
  	__FILE__, __LINE__)
  
  #define hammer2_io_getquick(hmp, lbase, lsize)				\
-@@ -1710,8 +2038,8 @@ void _hammer2_io_ref(hammer2_io_t *dio HAMMER2_IO_DEBUG_ARGS);
+@@ -1710,8 +2056,8 @@ void _hammer2_io_ref(hammer2_io_t *dio HAMMER2_IO_DEBUG_ARGS);
  #define hammer2_io_ref(dio)						\
  	_hammer2_io_ref((dio), __FILE__, __LINE__)
  
@@ -2089,7 +2114,7 @@ index a29c729..f01f6b5 100644
  			  __FILE__, __LINE__)
  
  #endif
-@@ -1900,6 +2228,8 @@ void hammer2_voldata_modify(hammer2_dev_t *hmp);
+@@ -1900,6 +2246,8 @@ void hammer2_voldata_modify(hammer2_dev_t *hmp);
  int hammer2_freemap_alloc(hammer2_chain_t *chain, size_t bytes);
  void hammer2_freemap_adjust(hammer2_dev_t *hmp,
  				hammer2_blockref_t *bref, int how);
@@ -2098,7 +2123,17 @@ index a29c729..f01f6b5 100644
  
  /*
   * hammer2_cluster.c
-@@ -1944,16 +2274,432 @@ void hammer2_dedup_clear(hammer2_dev_t *hmp);
+@@ -1919,6 +2267,9 @@ void hammer2_bulkfree_init(hammer2_dev_t *hmp);
+ void hammer2_bulkfree_uninit(hammer2_dev_t *hmp);
+ int hammer2_bulkfree_pass(hammer2_dev_t *hmp, hammer2_chain_t *vchain,
+ 			struct hammer2_ioc_bulkfree *bfi);
++int hammer2_bulkfree_run(hammer2_dev_t *hmp, struct hammer2_ioc_bulkfree *bfi,
++			int autorun);
++void hammer2_bulkfree_kick(hammer2_dev_t *hmp);
+ void hammer2_dummy_xop_from_chain(hammer2_xop_head_t *xop,
+ 			hammer2_chain_t *chain);
+ 
+@@ -1944,16 +2295,444 @@ void hammer2_dedup_clear(hammer2_dev_t *hmp);
   * hammer2_ondisk.c
   */
  int hammer2_open_devvp(const hammer2_devvp_list_t *devvpl, int ronly);
@@ -2127,6 +2162,7 @@ index a29c729..f01f6b5 100644
 +void hammer2_raid6_bf_begin(hammer2_dev_t *hmp);
 +int  hammer2_raid6_bf_mark(hammer2_dev_t *hmp, const hammer2_blockref_t *bref);
 +void hammer2_raid6_bf_end(hammer2_dev_t *hmp);
++void hammer2_raid6_discard(hammer2_dev_t *hmp, uint8_t *dmap);
 +
 +/*
 + * hammer2_raid6.c
@@ -2216,16 +2252,6 @@ index a29c729..f01f6b5 100644
 +}
 +
 +/*
-+ * One data column in a v3 RAIDZ2-native row.  Used to drive
-+ * hammer2_io_raid6_write_row() with one or many columns at once.
-+ */
-+typedef struct hammer2_row_col {
-+	int	disk_idx;	/* per-row data column's disk (not p/q) */
-+	void	*data;		/* column bytes (stripe_unit long) */
-+	size_t	bytes;		/* always == stripe_unit */
-+} hammer2_row_col_t;
-+
-+/*
 + * Parity writes of one sealed row that have been started, to be waited
 + * for and released by the caller (or by the reaper, see async seal).
 + */
@@ -2243,9 +2269,9 @@ index a29c729..f01f6b5 100644
 +	int		disk[HAMMER2_PQ_MAXBUFS];
 +};
 +
-+int hammer2_io_raid6_write_row(hammer2_dev_t *hmp,
-+		hammer2_off_t phys_off, const hammer2_row_col_t *cols,
-+		int ncols, size_t bytes, struct hammer2_pq_ent *pe);
++int hammer2_io_raid6_write_pq(hammer2_dev_t *hmp,
++		hammer2_off_t phys_off, const void *p_src, const void *q_src,
++		size_t bytes, struct hammer2_pq_ent *pe);
 +void hammer2_pq_add(struct hammer2_pq_ent *pe, struct buf *bp, int disk);
 +void hammer2_pq_throttle(hammer2_dev_t *hmp);
 +struct hammer2_pq_ent *hammer2_pq_register(hammer2_dev_t *hmp,
@@ -2262,16 +2288,19 @@ index a29c729..f01f6b5 100644
 +/*
 + * Open-row packing (6C).  See struct hammer2_open_row in
 + * hammer2_ondisk.c.  open_row_init/free handle lifecycle; alloc_in_row
-+ * is consulted from stripe_alloc; add_data is the putblk DATA-path
-+ * sink that captures col bytes for deferred P/Q; seal_all is called
++ * is consulted from stripe_alloc; open_row_fold (before the bp is
++ * disposed) and open_row_put_done (after) are the putblk DATA-path
++ * sink that folds the column into the row's P/Q; seal_all is called
 + * from the TXG flush hook before VOP_FSYNC.
 + */
 +struct hammer2_open_row;
 +void hammer2_raid6_open_rows_init(hammer2_dev_t *hmp);
 +void hammer2_raid6_open_rows_free(hammer2_dev_t *hmp);
-+void hammer2_raid6_open_row_add_data(hammer2_dev_t *hmp,
++void hammer2_raid6_open_row_fold(hammer2_dev_t *hmp,
 +		hammer2_off_t phys_off, int disk_idx,
-+		void *data /* takes ownership */, size_t bytes, int dropped);
++		const void *src, size_t bytes, int dropped);
++void hammer2_raid6_open_row_put_done(hammer2_dev_t *hmp,
++		hammer2_off_t phys_off, int disk_idx);
 +int  hammer2_raid6_seal_all_open_rows(hammer2_dev_t *hmp);
 +int  hammer2_raid6_col_arrived(hammer2_dev_t *hmp,
 +			       const hammer2_blockref_t *bref);
@@ -2441,6 +2470,14 @@ index a29c729..f01f6b5 100644
 +extern long hammer2_rz_rewrite_slots;	/* rewrites that took a fresh slot */
 +extern long hammer2_rz_col_released;
 +extern long hammer2_rz_put_anomaly;	/* second put on an arrived column */
++extern long hammer2_rz_fold_cols;	/* columns folded into P/Q at put */
++extern long hammer2_rz_fold_ns;		/* ns folding, total */
++extern long hammer2_rz_fold_wait;	/* folds that waited for another */
++extern long hammer2_rz_acc_miss;	/* accumulators kmalloc'd (pool empty) */
++extern long hammer2_rz_refold;		/* seals that recomputed P/Q */
++extern long hammer2_rz_refold_err;	/* columns a refold could not read */
++extern int hammer2_rz_acc_pool;		/* accumulators kept per mount */
++extern int hammer2_rz_refold_test;	/* test: refold every row at the seal */
 +extern long hammer2_rz_gen_wait_fail;	/* flushes failed by a gen wait */
 +extern long hammer2_rz_seal_full;	/* rows sealed when filled */
 +extern long hammer2_rz_seal_flush;	/* rows sealed by a flush */
@@ -2480,11 +2517,21 @@ index a29c729..f01f6b5 100644
 +extern long hammer2_rz_pq_drain_wait;	/* drains that had to wait */
 +extern long hammer2_rz_pq_high;		/* peak rows in flight */
 +extern long hammer2_rz_pq_hdr_viol;	/* header with parity in flight */
++extern int hammer2_discard;		/* vfs.hammer2.discard */
++extern int hammer2_discard_rate;
++extern int hammer2_discard_batch;
++extern long hammer2_rz_discard_rows;
++extern long hammer2_rz_discard_cmds;
++extern long hammer2_rz_discard_errors;
++extern long hammer2_rz_discard_skipped;
 +extern long hammer2_rz_bf_rows_freed;	/* rows freed by bulkfree, total */
 +extern long hammer2_rz_bf_reclaimed;	/* referenced rows found free (must stay 0) */
 +extern long hammer2_rz_bf_rows_live;	/* last pass: rows the tree references */
 +extern long hammer2_rz_bf_cols_live;	/* last pass: columns with a live chain */
 +extern long hammer2_rz_bf_cols_dead;	/* last pass: dead columns in those rows */
++extern int hammer2_autoreclaim_pct;	/* auto reclaim below this % free */
++extern int hammer2_autoreclaim_debug;
++extern long hammer2_autoreclaim_runs;	/* auto reclaim runs (2 passes each) */
 +extern long hammer2_rz_subcol_open;	/* sub-columns opened */
 +extern long hammer2_rz_subcol_close;	/* sub-columns closed (pin dropped) */
 +extern long hammer2_rz_subcol_chains;	/* chains placed in a sub-column */
@@ -2533,11 +2580,201 @@ index a29c729..f01f6b5 100644
  
  /*
   * More complex inlines
+diff --git a/sys/vfs/hammer2/hammer2_admin.c b/sys/vfs/hammer2/hammer2_admin.c
+index de7095d..95d4bef 100644
+--- a/sys/vfs/hammer2/hammer2_admin.c
++++ b/sys/vfs/hammer2/hammer2_admin.c
+@@ -175,7 +175,8 @@ hammer2_thr_wait_any(hammer2_thread_t *thr, uint32_t flags, int timo)
+ 			error = tsleep(&thr->flags, PINTERLOCKED,
+ 				       "h2twait", timo);
+ 		}
+-		if (error == ETIMEDOUT) {
++		/* tsleep() times out with EWOULDBLOCK, not ETIMEDOUT */
++		if (error == EWOULDBLOCK) {
+ 			error = HAMMER2_ERROR_ETIMEDOUT;
+ 			break;
+ 		}
+@@ -510,18 +511,29 @@ hammer2_xop_start_except(hammer2_xop_head_t *xop, hammer2_xop_desc_t *desc,
+ 	 */
+ 	if (xop->flags & HAMMER2_XOP_STRATEGY) {
+ 		/*
+-		 * Use worker space 0 associated with the current cpu
+-		 * for strategy ops.
++		 * Strategy ops use the strategy worker space.  Upstream
++		 * picks a thread on the current cpu, which keeps one
++		 * process's I/O on one cpu: a single sequential reader or
++		 * writer then does all its compression, checksums and
++		 * RAID6 work (and, under dm-crypt, competes with the
++		 * cipher) on one core while the others idle.  With
++		 * vfs.hammer2.spread_strategy (the default) consecutive
++		 * blocks rotate across the cpus instead.  Strategy ops on
++		 * different blocks are independent either way (several
++		 * threads per cpu already run them concurrently).
+ 		 */
+ 		hammer2_xop_strategy_t *xopst;
+ 		u_int which;
+ 
+ 		xopst = &((hammer2_xop_t *)xop)->xop_strategy;
+-		which = ((unsigned int)ip1->ihash +
+-			 ((unsigned int)xopst->lbase >> HAMMER2_PBUFRADIX)) %
+-			hammer2_xop_sgroups;
+-		ng = mycpu->gd_cpuid % hammer2_xop_mod +
+-		     hammer2_xop_mod * which;
++		which = (unsigned int)ip1->ihash +
++			((unsigned int)xopst->lbase >> HAMMER2_PBUFRADIX);
++		if (hammer2_spread_strategy) {
++			ng = which % (hammer2_xop_mod * hammer2_xop_sgroups);
++		} else {
++			ng = mycpu->gd_cpuid % hammer2_xop_mod +
++			     hammer2_xop_mod * (which % hammer2_xop_sgroups);
++		}
+ 	} else if (hammer2_spread_workers == 0 && ip1->cluster.nchains == 1) {
+ 		/*
+ 		 * For now try to keep the work on the same cpu to reduce
 diff --git a/sys/vfs/hammer2/hammer2_bulkfree.c b/sys/vfs/hammer2/hammer2_bulkfree.c
-index f4b9559..c862783 100644
+index f4b9559..448f589 100644
 --- a/sys/vfs/hammer2/hammer2_bulkfree.c
 +++ b/sys/vfs/hammer2/hammer2_bulkfree.c
-@@ -677,6 +677,17 @@ hammer2_bulkfree_pass(hammer2_dev_t *hmp, hammer2_chain_t *vchain,
+@@ -465,11 +465,106 @@ hammer2_bulkfree_uninit(hammer2_dev_t *hmp)
+ 	hammer2_thr_delete(&hmp->bfthr);
+ }
+ 
++/*
++ * Auto reclaim (v3 RAID6).  Data rows and metadata blocks are only ever
++ * freed by bulkfree, two passes apart (staged, then freed), so without
++ * it a volume under overwrites (a VM disk image, a database) fills up
++ * and fails with ENOSPC however little it holds.  The bulkfree thread
++ * checks the free space every HAMMER2_AUTORECLAIM_TICK and, when the
++ * data rows or the metadata zone are under vfs.hammer2.autoreclaim_pct
++ * free, runs two passes.  A writer that finds the space low kicks it
++ * (hammer2_bulkfree_kick) so it need not wait for the tick.
++ *
++ * A run that gains under 1% of a zone that is low means the volume
++ * really is that full: the next run waits HAMMER2_AUTORECLAIM_BACKOFF,
++ * or until another 1% of the volume has been written (an overwrite burst
++ * on a full volume must still get its garbage back).
++ */
++#define HAMMER2_AUTORECLAIM_TICK	(hz * 10)
++#define HAMMER2_AUTORECLAIM_BACKOFF	(hz * 300)
++
++struct hammer2_arspace {
++	hammer2_off_t	dt, df, mt, mf;
++};
++
++struct hammer2_arstate {
++	int		holdoff;	/* ticks: no run before, unless ... */
++	hammer2_off_t	lastfree;	/* ... free space fell 1% below this */
++};
++
++static int
++hammer2_autoreclaim_low(hammer2_dev_t *hmp, struct hammer2_arspace *sp)
++{
++	int pct = hammer2_autoreclaim_pct;
++
++	if (pct <= 0 || hmp->ronly || hmp->mount_count == 0 ||
++	    !hammer2_raid6_v3(hmp) || hmp->stripe_bitmap == NULL)
++		return 0;
++	hammer2_raid6_space_split(hmp, &sp->dt, &sp->df, &sp->mt, &sp->mf);
++	if (hammer2_autoreclaim_debug)
++		kprintf("hammer2: autoreclaim: data %jd/%jdM metadata "
++			"%jd/%jdM free\n", (intmax_t)(sp->df >> 20),
++			(intmax_t)(sp->dt >> 20), (intmax_t)(sp->mf >> 20),
++			(intmax_t)(sp->mt >> 20));
++	return (sp->df < sp->dt / 100 * pct || sp->mf < sp->mt / 100 * pct);
++}
++
++void
++hammer2_bulkfree_kick(hammer2_dev_t *hmp)
++{
++	if (hammer2_autoreclaim_pct > 0 && hmp->bfthr.td != NULL &&
++	    (hmp->bfthr.flags & HAMMER2_THREAD_REMASTER) == 0)
++		hammer2_thr_signal(&hmp->bfthr, HAMMER2_THREAD_REMASTER);
++}
++
++static void
++hammer2_autoreclaim(hammer2_dev_t *hmp, struct hammer2_arstate *st)
++{
++	hammer2_ioc_bulkfree_t bfi;
++	struct hammer2_arspace s0, s1;
++	hammer2_off_t onepct;
++	int productive;
++	int error = 0;
++	int i;
++
++	if (!hammer2_autoreclaim_low(hmp, &s0))
++		return;
++	onepct = (s0.dt + s0.mt) / 100;
++	if ((int)(ticks - st->holdoff) < 0 &&
++	    s0.df + s0.mf + onepct >= st->lastfree)
++		return;
++	for (i = 0; i < 2; i++) {
++		bzero(&bfi, sizeof(bfi));
++		bfi.size = 8192 * 1024;
++		error = hammer2_bulkfree_run(hmp, &bfi, 1);
++		if (error)
++			break;
++	}
++	if (hammer2_autoreclaim_debug)
++		kprintf("hammer2: autoreclaim: run error %d\n", error);
++	if (error == EBUSY)	/* a manual bulkfree or an unmount */
++		return;
++	++hammer2_autoreclaim_runs;
++	s1 = s0;
++	hammer2_autoreclaim_low(hmp, &s1);
++	kprintf("hammer2: %s: auto reclaim: data %jdM -> %jdM free, "
++		"metadata %jdM -> %jdM free%s\n", hmp->devrepname,
++		(intmax_t)(s0.df >> 20), (intmax_t)(s1.df >> 20),
++		(intmax_t)(s0.mf >> 20), (intmax_t)(s1.mf >> 20),
++		error ? " (error)" : "");
++	productive = (s1.df >= s0.df + s0.dt / 100 ||
++		      s1.mf >= s0.mf + s0.mt / 100);
++	st->holdoff = ticks;
++	if (error || !productive)
++		st->holdoff += HAMMER2_AUTORECLAIM_BACKOFF;
++	st->lastfree = s1.df + s1.mf;
++}
++
+ static void
+ hammer2_bulkfree_thread(void *arg)
+ {
+ 	hammer2_thread_t *thr = arg;
+-	hammer2_ioc_bulkfree_t bfi;
++	struct hammer2_arstate st = { ticks, 0 };
+ 	uint32_t flags;
+ 
+ 	for (;;) {
+@@ -478,10 +573,14 @@ hammer2_bulkfree_thread(void *arg)
+ 				     HAMMER2_THREAD_FREEZE |
+ 				     HAMMER2_THREAD_UNFREEZE |
+ 				     HAMMER2_THREAD_REMASTER,
+-				     hz * 60);
++				     HAMMER2_AUTORECLAIM_TICK);
+ 
+ 		flags = thr->flags;
+ 		cpu_ccfence();
++		if (hammer2_autoreclaim_debug)
++			kprintf("hammer2: autoreclaim: tick flags %08x "
++				"holdoff %d\n", flags,
++				(int)(ticks - st.holdoff));
+ 		if (flags & HAMMER2_THREAD_STOP)
+ 			break;
+ 		if (flags & HAMMER2_THREAD_FREEZE) {
+@@ -497,12 +596,9 @@ hammer2_bulkfree_thread(void *arg)
+ 		}
+ 		if (flags & HAMMER2_THREAD_FROZEN)
+ 			continue;
+-		if (flags & HAMMER2_THREAD_REMASTER) {
++		if (flags & HAMMER2_THREAD_REMASTER)
+ 			hammer2_thr_signal2(thr, 0, HAMMER2_THREAD_REMASTER);
+-			bzero(&bfi, sizeof(bfi));
+-			bfi.size = 8192 * 1024;
+-			/* hammer2_bulkfree_pass(thr->hmp, &bfi); */
+-		}
++		hammer2_autoreclaim(thr->hmp, &st);
+ 	}
+ 	thr->td = NULL;
+ 	hammer2_thr_signal(thr, HAMMER2_THREAD_STOPPED);
+@@ -677,6 +773,17 @@ hammer2_bulkfree_pass(hammer2_dev_t *hmp, hammer2_chain_t *vchain,
  		}
  		cbinfo.backout = NULL;
  
@@ -2555,7 +2792,7 @@ index f4b9559..c862783 100644
  		/*
  		 * If the complete scan succeeded we can synchronize our
  		 * in-memory freemap against live storage.  If an abort
-@@ -825,6 +836,13 @@ h2_bulkfree_callback(hammer2_bulkfree_info_t *cbinfo, hammer2_blockref_t *bref)
+@@ -825,6 +932,13 @@ h2_bulkfree_callback(hammer2_bulkfree_info_t *cbinfo, hammer2_blockref_t *bref)
  		}
  	}
  
@@ -4429,7 +4666,7 @@ index 4b3656b..2c05594 100644
  			if (iter->relaxed == 0)
  				iter->relaxed = 1;
 diff --git a/sys/vfs/hammer2/hammer2_io.c b/sys/vfs/hammer2/hammer2_io.c
-index 31be24e..251264f 100644
+index 31be24e..2971a65 100644
 --- a/sys/vfs/hammer2/hammer2_io.c
 +++ b/sys/vfs/hammer2/hammer2_io.c
 @@ -33,6 +33,10 @@
@@ -5132,23 +5369,33 @@ index 31be24e..251264f 100644
  	/*
  	 * Clear INPROG and WAITING, set GOOD wake up anyone waiting.
  	 */
-@@ -465,8 +925,63 @@ _hammer2_io_putblk(hammer2_io_t **diop HAMMER2_IO_DEBUG_ARGS)
+@@ -465,8 +925,65 @@ _hammer2_io_putblk(hammer2_io_t **diop HAMMER2_IO_DEBUG_ARGS)
  		 * Non-errored disposal of bp
  		 */
  		if (orefs & HAMMER2_DIO_DIRTY) {
-+			char *raid6_data = NULL;
 +			char *md_mirror_data = NULL;
 +			int rz_meta = 0;
++			int rz_col = 0;
 +			int dropped;
 +
  			dio_write_stats_update(dio, bp);
  
 +			/*
-+			 * v3 RAIDZ2-native: capture the data column for
-+			 * parity-protected btypes (DATA/DIRENT) before
-+			 * releasing bp.  Parity is computed after bp is
-+			 * released so write_scratch's P/Q writes do not
-+			 * contend with this bp.
++			 * RAID6 degraded: if this DIO's device is a failed
++			 * disk, the data column is not written to it.
++			 */
++			dropped = (hmp->raid_type == HAMMER2_RAID_TYPE_RAID6 &&
++				   hmp->raid_nfailed > 0 &&
++				   dio->disk_idx >= 0 &&
++				   hmp->raid_failed[dio->disk_idx]);
++
++			/*
++			 * v3 RAIDZ2-native: fold the data column of the
++			 * parity-protected btypes (DATA/DIRENT) into its
++			 * open row's P/Q straight from bp, before bp is
++			 * disposed (S3: no copy).  The row may seal only
++			 * after the disposal (open_row_put_done below), so
++			 * a seal's P/Q writes never wait with this bp held.
 +			 *
 +			 * For metadata btypes (INODE/INDIRECT/FREEMAP_*)
 +			 * we capture for the mirror copies on the sibling
@@ -5158,9 +5405,11 @@ index 31be24e..251264f 100644
 +				if (dio->btype == HAMMER2_BREF_TYPE_DATA ||
 +				    dio->btype == HAMMER2_BREF_TYPE_DIRENT) {
 +					bkvasync(bp);
-+					raid6_data = kmalloc(psize,
-+					    M_HAMMER2, M_WAITOK);
-+					bcopy(bp->b_data, raid6_data, psize);
++					hammer2_raid6_open_row_fold(hmp,
++					    pbase & HAMMER2_RAID6_PHYS_MASK,
++					    dio->disk_idx, bp->b_data, psize,
++					    dropped);
++					rz_col = 1;
 +				} else if (dio->btype ==
 +					    HAMMER2_BREF_TYPE_INODE ||
 +					   dio->btype ==
@@ -5178,25 +5427,15 @@ index 31be24e..251264f 100644
 +				}
 +			}
 +
-+			/*
-+			 * RAID6 degraded: if this DIO's device is a failed
-+			 * disk, skip writing the data column to it.
-+			 * Parity is updated below after bp is released.
-+			 */
-+			if (hmp->raid_type == HAMMER2_RAID_TYPE_RAID6 &&
-+			    hmp->raid_nfailed > 0 &&
-+			    dio->disk_idx >= 0 &&
-+			    hmp->raid_failed[dio->disk_idx]) {
-+				if (bp)
-+					brelse(bp);
++			if (dropped) {
++				brelse(bp);
 +				bp = NULL;
 +			}
-+			dropped = (bp == NULL);	/* primary not written */
 +
  			/*
  			 * Allows dirty buffers to accumulate and
  			 * possibly be canceled (e.g. by a 'rm'),
-@@ -482,35 +997,125 @@ _hammer2_io_putblk(hammer2_io_t **diop HAMMER2_IO_DEBUG_ARGS)
+@@ -482,35 +999,119 @@ _hammer2_io_putblk(hammer2_io_t **diop HAMMER2_IO_DEBUG_ARGS)
  			 * write.  This typically occurs in the write-behind
  			 * case when writing to large files.
  			 */
@@ -5262,21 +5501,15 @@ index 31be24e..251264f 100644
 +			/*
 +			 * v3 RAIDZ2-native deferred parity (6C packing).
 +			 *
-+			 * Hand the col bytes to the open-row tracker.  P/Q
-+			 * is computed when the row fills (n_alloc==ndata
-+			 * and all data present) or at TXG flush boundary
++			 * The column is folded into its row's P/Q; mark it
++			 * done.  The row seals when it fills (n_alloc ==
++			 * ndata, every column done) or at the TXG flush
 +			 * via hammer2_raid6_seal_all_open_rows().
-+			 *
-+			 * Ownership of raid6_data passes to the tracker;
-+			 * it kfree's after the row seals.
 +			 */
-+			if (raid6_data) {
-+				hammer2_off_t phys_off =
-+				    pbase & HAMMER2_RAID6_PHYS_MASK;
-+				hammer2_raid6_open_row_add_data(hmp,
-+				    phys_off, dio->disk_idx,
-+				    raid6_data, psize, dropped);
-+				raid6_data = NULL;
++			if (rz_col) {
++				hammer2_raid6_open_row_put_done(hmp,
++				    pbase & HAMMER2_RAID6_PHYS_MASK,
++				    dio->disk_idx);
 +			}
 +
 +			/*
@@ -5323,7 +5556,7 @@ index 31be24e..251264f 100644
 +
 +		/*
 +		 * v3: a dirtied DATA/DIRENT dio whose I/O errored (GOOD
-+		 * clear) never reaches the open_row_add_data above.  Its
++		 * clear) never reaches the open_row_fold above.  Its
 +		 * column is still reserved, and a row of an older
 +		 * generation seals only once every reserved column has
 +		 * arrived, so release it as a zero column.
@@ -5341,7 +5574,7 @@ index 31be24e..251264f 100644
  	/*
  	 * Update iofree_count before disposing of the dio
  	 */
-@@ -557,41 +1162,45 @@ hammer2_io_data(hammer2_io_t *dio, off_t lbase)
+@@ -557,41 +1158,45 @@ hammer2_io_data(hammer2_io_t *dio, off_t lbase)
  	struct buf *bp;
  	int off;
  
@@ -5395,7 +5628,7 @@ index 31be24e..251264f 100644
  #ifdef HAMMER2_IO_DEBUG
  	if ((dio = *diop) != NULL) {
  #if 0
-@@ -610,7 +1219,8 @@ _hammer2_io_getquick(hammer2_dev_t *hmp, off_t lbase,
+@@ -610,7 +1215,8 @@ _hammer2_io_getquick(hammer2_dev_t *hmp, off_t lbase,
  	hammer2_io_t *dio;
  
  	dio = _hammer2_io_getblk(hmp, 0, lbase, lsize,
@@ -5405,7 +5638,7 @@ index 31be24e..251264f 100644
  	return dio;
  }
  
-@@ -691,7 +1301,9 @@ hammer2_io_dedup_set(hammer2_dev_t *hmp, hammer2_blockref_t *bref)
+@@ -691,7 +1297,9 @@ hammer2_io_dedup_set(hammer2_dev_t *hmp, hammer2_blockref_t *bref)
  	int lsize;
  	int isgood;
  
@@ -5416,7 +5649,7 @@ index 31be24e..251264f 100644
  	if ((int)(bref->data_off & HAMMER2_OFF_MASK_RADIX))
  		lsize = 1 << (int)(bref->data_off & HAMMER2_OFF_MASK_RADIX);
  	else
-@@ -707,6 +1319,12 @@ hammer2_io_dedup_set(hammer2_dev_t *hmp, hammer2_blockref_t *bref)
+@@ -707,6 +1315,12 @@ hammer2_io_dedup_set(hammer2_dev_t *hmp, hammer2_blockref_t *bref)
   * a modified chain is destroyed or by the bulkfree code.  No buffer
   * is needed for this operation.  If the DIO no longer exists it is
   * equivalent to the bits not being set.
@@ -5429,7 +5662,7 @@ index 31be24e..251264f 100644
   */
  void
  hammer2_io_dedup_delete(hammer2_dev_t *hmp, uint8_t btype,
-@@ -720,7 +1338,9 @@ hammer2_io_dedup_delete(hammer2_dev_t *hmp, uint8_t btype,
+@@ -720,7 +1334,9 @@ hammer2_io_dedup_delete(hammer2_dev_t *hmp, uint8_t btype,
  		return;
  	if (btype != HAMMER2_BREF_TYPE_DATA)
  		return;
@@ -5440,7 +5673,7 @@ index 31be24e..251264f 100644
  	if (dio) {
  		if (data_off < dio->pbase ||
  		    (data_off & ~HAMMER2_OFF_MASK_RADIX) + bytes >
-@@ -746,8 +1366,10 @@ hammer2_io_dedup_assert(hammer2_dev_t *hmp, hammer2_off_t data_off, u_int bytes)
+@@ -746,8 +1362,10 @@ hammer2_io_dedup_assert(hammer2_dev_t *hmp, hammer2_off_t data_off, u_int bytes)
  	hammer2_io_t *dio;
  	int isgood;
  
@@ -5452,7 +5685,7 @@ index 31be24e..251264f 100644
  	if (dio) {
  		KASSERT((dio->dedup_alloc &
  			  hammer2_dedup_mask(dio, data_off, bytes)) == 0,
-@@ -764,7 +1386,7 @@ static
+@@ -764,7 +1382,7 @@ static
  void
  dio_write_stats_update(hammer2_io_t *dio, struct buf *bp)
  {
@@ -5461,7 +5694,7 @@ index 31be24e..251264f 100644
  		return;
  	hammer2_adjwritecounter(dio->btype, dio->psize);
  }
-@@ -786,82 +1408,3750 @@ _hammer2_io_ref(hammer2_io_t *dio HAMMER2_IO_DEBUG_ARGS)
+@@ -786,82 +1404,3750 @@ _hammer2_io_ref(hammer2_io_t *dio HAMMER2_IO_DEBUG_ARGS)
  	atomic_add_64(&dio->refs, 1);
  }
  
@@ -9266,7 +9499,7 @@ index 31be24e..251264f 100644
  	hammer2_io_t *dio;
  	hammer2_io_t **diop;
  	hammer2_io_t **cleanapp;
-@@ -961,3 +5251,82 @@ hammer2_io_hash_cleanup_all(hammer2_dev_t *hmp)
+@@ -961,3 +5247,82 @@ hammer2_io_hash_cleanup_all(hammer2_dev_t *hmp)
  		}
  	}
  }
@@ -9350,7 +9583,7 @@ index 31be24e..251264f 100644
 +	return error == 0 ? 0 : EIO;
 +}
 diff --git a/sys/vfs/hammer2/hammer2_ioctl.c b/sys/vfs/hammer2/hammer2_ioctl.c
-index 5644f4e..0e4a5f6 100644
+index 5644f4e..1c80790 100644
 --- a/sys/vfs/hammer2/hammer2_ioctl.c
 +++ b/sys/vfs/hammer2/hammer2_ioctl.c
 @@ -41,8 +41,10 @@
@@ -9431,18 +9664,66 @@ index 5644f4e..0e4a5f6 100644
  	if (mode) {
  		kprintf("hammer2: WARNING: Emergency mode enabled\n");
  		atomic_set_int(&pmp->flags, HAMMER2_PMPF_EMERG);
-@@ -1093,6 +1141,7 @@ hammer2_ioctl_bulkfree_scan(hammer2_inode_t *ip, void *data)
- 	hammer2_chain_t *vchain;
- 	int error;
- 	int didsnap;
-+	int v3;
+@@ -1090,9 +1138,6 @@ hammer2_ioctl_bulkfree_scan(hammer2_inode_t *ip, void *data)
+ 	hammer2_ioc_bulkfree_t *bfi = data;
+ 	hammer2_dev_t	*hmp;
+ 	hammer2_pfs_t	*pmp;
+-	hammer2_chain_t *vchain;
+-	int error;
+-	int didsnap;
  
  	pmp = ip->pmp;
  	ip = pmp->iroot;
-@@ -1111,6 +1160,15 @@ hammer2_ioctl_bulkfree_scan(hammer2_inode_t *ip, void *data)
+@@ -1102,19 +1147,63 @@ hammer2_ioctl_bulkfree_scan(hammer2_inode_t *ip, void *data)
+ 		return (EINVAL);
+ 	if (bfi == NULL)
+ 		return (EINVAL);
++	return hammer2_bulkfree_run(hmp, bfi, 0);
++}
++
++/*
++ * One bulkfree pass over hmp: sync every mount of the media, scan a
++ * snapshot (or the live topology on ENOSPC) and reconcile the freemaps.
++ * From the ioctl (auto == 0), or from hmp's bulkfree thread (auto != 0,
++ * auto reclaim): that one does not wait for the lock, since a manual
++ * pass holding it freezes the thread, and the thread does not freeze
++ * itself.
++ */
++int
++hammer2_bulkfree_run(hammer2_dev_t *hmp, hammer2_ioc_bulkfree_t *bfi,
++		     int autorun)
++{
++	hammer2_pfs_t	*pmp;
++	hammer2_chain_t *vchain;
++	int error = 0;
++	int didsnap;
++	int v3;
+ 
+ 	/*
+ 	 * Bulkfree has to be serialized to guarantee at least one sync
+ 	 * inbetween bulkfrees.
+ 	 */
+-	error = lockmgr(&hmp->bflock, LK_EXCLUSIVE | LK_PCATCH);
++	if (autorun)
++		error = lockmgr(&hmp->bflock, LK_EXCLUSIVE | LK_NOWAIT);
++	else
++		error = lockmgr(&hmp->bflock, LK_EXCLUSIVE | LK_PCATCH);
  	if (error)
  		return error;
  
++	/*
++	 * The bulkfree thread must not sleep for hammer2_mntlk: unmount
++	 * holds it while it waits for the thread to stop.
++	 */
++	if (autorun) {
++		if (lockmgr(&hammer2_mntlk, LK_EXCLUSIVE | LK_NOWAIT)) {
++			lockmgr(&hmp->bflock, LK_RELEASE);
++			return EBUSY;
++		}
++	} else {
++		lockmgr(&hammer2_mntlk, LK_EXCLUSIVE);
++	}
++
 +	/*
 +	 * v3: start recording stripe allocations before the sync, so a
 +	 * slot allocated after it, and so missing from the snapshot, is
@@ -9455,7 +9736,22 @@ index 5644f4e..0e4a5f6 100644
  	/*
  	 * Sync all mounts related to the media
  	 */
-@@ -1174,6 +1232,8 @@ hammer2_ioctl_bulkfree_scan(hammer2_inode_t *ip, void *data)
+-	lockmgr(&hammer2_mntlk, LK_EXCLUSIVE);
+ 	TAILQ_FOREACH(pmp, &hammer2_pfslist, mntentry) {
+ 		int etmp;
+ 		int i;
+@@ -1159,7 +1248,9 @@ hammer2_ioctl_bulkfree_scan(hammer2_inode_t *ip, void *data)
+ 	if (didsnap == 0)
+ 		hammer2_trans_init(hmp->spmp, HAMMER2_TRANS_ISFLUSH);
+ 
+-	if (bfi) {
++	if (autorun) {
++		error = hammer2_bulkfree_pass(hmp, vchain, bfi);
++	} else {
+ 		hammer2_thr_freeze(&hmp->bfthr);
+ 		error = hammer2_bulkfree_pass(hmp, vchain, bfi);
+ 		hammer2_thr_unfreeze(&hmp->bfthr);
+@@ -1174,6 +1265,8 @@ hammer2_ioctl_bulkfree_scan(hammer2_inode_t *ip, void *data)
  	error = hammer2_error_to_errno(error);
  
  failed:
@@ -9464,7 +9760,7 @@ index 5644f4e..0e4a5f6 100644
  	lockmgr(&hmp->bflock, LK_RELEASE);
  	return error;
  }
-@@ -1452,3 +1512,632 @@ failed:
+@@ -1452,3 +1545,654 @@ failed:
  
  	return error;
  }
@@ -9496,11 +9792,34 @@ index 5644f4e..0e4a5f6 100644
 +}
 +
 +/*
++ * Do two devices share media?  Slices of one disk (da0s1, da0s2) do
++ * not when their ranges are disjoint; the whole disk overlaps every
++ * slice.  When the ranges cannot be read, assume they overlap.
++ */
++static int
++hammer2_raid6_dev_overlap(struct vnode *a, struct vnode *b)
++{
++	struct partinfo pa;
++	struct partinfo pb;
++
++	if (a->v_rdev->si_disk == NULL ||
++	    a->v_rdev->si_disk != b->v_rdev->si_disk)
++		return 0;
++	if (VOP_IOCTL(a, DIOCGPART, (void *)&pa, 0,
++		      curthread->td_ucred, NULL) != 0 ||
++	    VOP_IOCTL(b, DIOCGPART, (void *)&pb, 0,
++		      curthread->td_ucred, NULL) != 0)
++		return 1;
++	return (pa.media_offset < pb.media_offset + pb.media_size &&
++		pb.media_offset < pa.media_offset + pa.media_size);
++}
++
++/*
 + * Check a device offered to raid replace for failed slot `slot`.  The
 + * device is already open (ours); rebuild_lk is held exclusive, so the
 + * members cannot change.  Returns 0, or:
 + *
-+ *	EBUSY	another member (same vnode, same disk or same path), or
++ *	EBUSY	another member (same vnode, path or overlapping media), or
 + *		mounted or open elsewhere: a resilver onto it would
 + *		overwrite a live column
 + *	ENOSPC	smaller than the member it replaces
@@ -9536,9 +9855,8 @@ index 5644f4e..0e4a5f6 100644
 +		    (dev->devvp && (dev->devvp == new_devvp ||
 +		     (dev->devvp->v_rdev &&
 +		      (dev->devvp->v_rdev == new_devvp->v_rdev ||
-+		       (dev->devvp->v_rdev->si_disk &&
-+			dev->devvp->v_rdev->si_disk ==
-+			new_devvp->v_rdev->si_disk)))))) {
++		       hammer2_raid6_dev_overlap(dev->devvp,
++						 new_devvp)))))) {
 +			kprintf("hammer2: raid replace: %s is already "
 +				"member %d of the array\n", new_path, i);
 +			return EBUSY;
@@ -10290,10 +10608,10 @@ index 20e92bb..35a55d4 100644
  
  #endif /* !_VFS_HAMMER2_IOCTL_H_ */
 diff --git a/sys/vfs/hammer2/hammer2_ondisk.c b/sys/vfs/hammer2/hammer2_ondisk.c
-index 85a9d08..d7e8502 100644
+index 85a9d08..f0833e4 100644
 --- a/sys/vfs/hammer2/hammer2_ondisk.c
 +++ b/sys/vfs/hammer2/hammer2_ondisk.c
-@@ -45,7 +45,13 @@
+@@ -45,7 +45,16 @@
  #include <sys/objcache.h>
  #include <sys/lock.h>
  
@@ -10302,12 +10620,15 @@ index 85a9d08..d7e8502 100644
  #include "hammer2.h"
 +#include "hammer2_raid6.h"
 +
++#include <bus/cam/scsi/scsi_daio.h>
++
 +extern int hammer2_j2_allow_rollback;
++extern int hammer2_quorum_force;
 +extern int hammer2_j2_rollback_max;
  
  #define hprintf(X, ...)	kprintf("hammer2_ondisk: " X, ## __VA_ARGS__)
  
-@@ -97,12 +103,25 @@ hammer2_open_devvp(const hammer2_devvp_list_t *devvpl, int ronly)
+@@ -97,12 +106,25 @@ hammer2_open_devvp(const hammer2_devvp_list_t *devvpl, int ronly)
  	hammer2_devvp_t *e;
  	struct vnode *devvp;
  	const char *path;
@@ -10335,7 +10656,7 @@ index 85a9d08..d7e8502 100644
  		count = vcount(devvp);
  		if (count > 0) {
  			hprintf("%s already has %d references\n", path, count);
-@@ -120,35 +139,152 @@ hammer2_open_devvp(const hammer2_devvp_list_t *devvpl, int ronly)
+@@ -120,35 +142,152 @@ hammer2_open_devvp(const hammer2_devvp_list_t *devvpl, int ronly)
  				hprintf("failed to open %s %d\n", path, error);
  		}
  		vn_unlock(devvp);
@@ -10493,7 +10814,7 @@ index 85a9d08..d7e8502 100644
  int
  hammer2_init_devvp(const char *blkdevs, int rootmount,
  		   hammer2_devvp_list_t *devvpl)
-@@ -198,6 +334,22 @@ hammer2_init_devvp(const char *blkdevs, int rootmount,
+@@ -198,6 +337,22 @@ hammer2_init_devvp(const char *blkdevs, int rootmount,
  		error = hammer2_lookup_device(path, rootmount, &devvp);
  		if (error) {
  			KKASSERT(!devvp);
@@ -10516,7 +10837,7 @@ index 85a9d08..d7e8502 100644
  			hprintf("failed to lookup %s %d\n", path, error);
  			break;
  		}
-@@ -221,10 +373,11 @@ hammer2_cleanup_devvp(hammer2_devvp_list_t *devvpl)
+@@ -221,10 +376,11 @@ hammer2_cleanup_devvp(hammer2_devvp_list_t *devvpl)
  		e = TAILQ_FIRST(devvpl);
  		TAILQ_REMOVE(devvpl, e, entry);
  		/* devvp */
@@ -10532,7 +10853,7 @@ index 85a9d08..d7e8502 100644
  		e->devvp = NULL;
  		/* path */
  		KKASSERT(e->path);
-@@ -245,8 +398,14 @@ hammer2_verify_volumes_common(const hammer2_volume_t *volumes,
+@@ -245,8 +401,14 @@ hammer2_verify_volumes_common(const hammer2_volume_t *volumes,
  	int i;
  	uuid_t uuid;
  
@@ -10549,7 +10870,7 @@ index 85a9d08..d7e8502 100644
  		hprintf("volume id %d must be %d\n", rootvoldata->volu_id,
  			HAMMER2_ROOT_VOLUME);
  		return EINVAL;
-@@ -264,11 +423,12 @@ hammer2_verify_volumes_common(const hammer2_volume_t *volumes,
+@@ -264,11 +426,12 @@ hammer2_verify_volumes_common(const hammer2_volume_t *volumes,
  		if (vol->id == -1)
  			continue;
  		path = vol->dev->path;
@@ -10567,7 +10888,7 @@ index 85a9d08..d7e8502 100644
  		if (vol->offset == (hammer2_off_t)-1) {
  			hprintf("%s has bad offset 0x%016jx\n", path,
  				(intmax_t)vol->offset);
-@@ -462,6 +622,81 @@ hammer2_verify_volumes_2(const hammer2_volume_t *volumes,
+@@ -462,6 +625,81 @@ hammer2_verify_volumes_2(const hammer2_volume_t *volumes,
  	return 0;
  }
  
@@ -10649,7 +10970,7 @@ index 85a9d08..d7e8502 100644
  static int
  hammer2_verify_volumes(const hammer2_volume_t *volumes,
  		       const hammer2_volume_data_t *rootvoldata)
-@@ -472,106 +707,251 @@ hammer2_verify_volumes(const hammer2_volume_t *volumes,
+@@ -472,106 +710,251 @@ hammer2_verify_volumes(const hammer2_volume_t *volumes,
  	if (error)
  		return error;
  
@@ -10965,7 +11286,7 @@ index 85a9d08..d7e8502 100644
  static void
  hammer2_print_uuid_mismatch(uuid_t *uuid1, uuid_t *uuid2, const char *id)
  {
-@@ -584,7 +964,7 @@ hammer2_print_uuid_mismatch(uuid_t *uuid1, uuid_t *uuid2, const char *id)
+@@ -584,7 +967,7 @@ hammer2_print_uuid_mismatch(uuid_t *uuid1, uuid_t *uuid2, const char *id)
  }
  
  int
@@ -10974,7 +11295,7 @@ index 85a9d08..d7e8502 100644
  		     hammer2_volume_t *volumes,
  		     hammer2_volume_data_t *rootvoldata,
  		     int *rootvolzone,
-@@ -597,6 +977,18 @@ hammer2_init_volumes(struct mount *mp, const hammer2_devvp_list_t *devvpl,
+@@ -597,6 +980,18 @@ hammer2_init_volumes(struct mount *mp, const hammer2_devvp_list_t *devvpl,
  	const char *path;
  	uuid_t fsid, fstype;
  	int i, zone, error = 0, version = -1, nvolumes = 0;
@@ -10993,7 +11314,7 @@ index 85a9d08..d7e8502 100644
  
  	for (i = 0; i < HAMMER2_MAX_VOLUMES; ++i) {
  		vol = &volumes[i];
-@@ -607,18 +999,59 @@ hammer2_init_volumes(struct mount *mp, const hammer2_devvp_list_t *devvpl,
+@@ -607,18 +1002,59 @@ hammer2_init_volumes(struct mount *mp, const hammer2_devvp_list_t *devvpl,
  	}
  
  	voldata = kmalloc(sizeof(*voldata), M_HAMMER2, M_WAITOK | M_ZERO);
@@ -11055,7 +11376,7 @@ index 85a9d08..d7e8502 100644
  			hprintf("failed to read %s's volume header\n", path);
  			error = -error;
  			goto done;
-@@ -677,22 +1110,328 @@ hammer2_init_volumes(struct mount *mp, const hammer2_devvp_list_t *devvpl,
+@@ -677,22 +1113,362 @@ hammer2_init_volumes(struct mount *mp, const hammer2_devvp_list_t *devvpl,
  			error = EINVAL;
  			goto done;
  		}
@@ -11195,6 +11516,7 @@ index 85a9d08..d7e8502 100644
 +		uint64_t chosen = target;
 +		uint64_t lowest = (uint64_t)-1;
 +		uint32_t seen_count = 0;
++		int forced = 0;
 +		uint32_t rollback_max = (uint32_t)
 +		    (hammer2_j2_rollback_max > 0 ?
 +		     hammer2_j2_rollback_max : 8);
@@ -11225,6 +11547,31 @@ index 85a9d08..d7e8502 100644
 +				lowest = disk_seqs[j];
 +		}
 +
++		/*
++		 * Two members missing that no header calls FAILED (unplugged
++		 * or not unlocked while the array was down): the rest are
++		 * not a majority, and nothing here can tell whether the
++		 * missing pair went on without them (a split brain, if both
++		 * halves were mounted on their own).  RAID6 can still read
++		 * everything, so vfs.hammer2.quorum_force=1 lets one mount go
++		 * ahead, as long as ndisks - 2 members are present and all of
++		 * them support the chosen seq (the vote below then needs
++		 * every one of them).  The missing members are marked FAILED
++		 * as with any absent disk, so a later mount with them
++		 * resilvers them rather than trusting them.  The sysctl is
++		 * cleared here, so it authorizes one mount.
++		 */
++		if (seen_count < majority && seen_count >= ndisks - 2 &&
++		    hammer2_quorum_force) {
++			hammer2_quorum_force = 0;
++			forced = 1;
++			hprintf("v3 quorum: vfs.hammer2.quorum_force: mounting "
++				"with %u of %u disks (a majority is %u); the "
++				"missing disks will be marked failed\n",
++				seen_count, ndisks, majority);
++			majority = seen_count;
++		}
++
 +		for (;;) {
 +			nsupport = 0;
 +			for (j = 0; j < HAMMER2_MAX_VOLUMES; j++) {
@@ -11244,6 +11591,14 @@ index 85a9d08..d7e8502 100644
 +					(uintmax_t)target,
 +					(uintmax_t)lowest,
 +					seen_count, ndisks, majority);
++				if (!forced && seen_count < majority &&
++				    seen_count >= ndisks - 2) {
++					hprintf("v3 quorum: if the missing "
++						"disks are gone and were not "
++						"mounted without these, set "
++						"vfs.hammer2.quorum_force=1 "
++						"and mount again\n");
++				}
 +				error = ENXIO;
 +				goto done;
 +			}
@@ -11385,7 +11740,7 @@ index 85a9d08..d7e8502 100644
  done:
  	if (!error) {
  		if (!rootvoldata->version) {
-@@ -703,6 +1442,7 @@ done:
+@@ -703,6 +1479,7 @@ done:
  			error = hammer2_verify_volumes(volumes, rootvoldata);
  	}
  	kfree(voldata, M_HAMMER2);
@@ -11393,7 +11748,7 @@ index 85a9d08..d7e8502 100644
  
  	return error;
  }
-@@ -738,3 +1478,2182 @@ hammer2_get_volume(hammer2_dev_t *hmp, hammer2_off_t offset)
+@@ -738,3 +1515,2556 @@ hammer2_get_volume(hammer2_dev_t *hmp, hammer2_off_t offset)
  
  	return ret;
  }
@@ -11917,7 +12272,7 @@ index 85a9d08..d7e8502 100644
 + * TXG that hasn't sealed P/Q yet.  The allocator packs additional
 + * chains into existing open rows so up to ndata chains share one
 + * row's parity columns.  Rows seal when full (n_alloc == ndata and
-+ * every alloc'd col has col_data) or at TXG flush boundary.
++ * every alloc'd col is done) or at TXG flush boundary.
 + *
 + * Stored as a TAILQ.  Entries are kmalloc'd at register time and
 + * kfree'd at seal time — no fixed cap, never force-seal an
@@ -11951,6 +12306,49 @@ index 85a9d08..d7e8502 100644
 +
 +	key.row_id = row_id;
 +	return RB_FIND(hammer2_orow_tree, &hmp->open_rows_tree, &key);
++}
++
++/*
++ * P/Q accumulators (S3): one stripe unit each, two per open row that has
++ * a column folded.  Freed ones are kept on hmp->accpool, up to
++ * vfs.hammer2.rz_acc_pool, so the steady state does no 64 KB kmalloc
++ * (a large kfree costs TLB-shootdown IPIs).  The pool is under
++ * stripe_bitmap_spin; kmalloc/kfree run without it.
++ */
++static void *
++hammer2_raid6_acc_get(hammer2_dev_t *hmp)
++{
++	void *p = NULL;
++
++	hammer2_spin_ex(&hmp->stripe_bitmap_spin);
++	if (hmp->accpool_n > 0)
++		p = hmp->accpool[--hmp->accpool_n];
++	hammer2_spin_unex(&hmp->stripe_bitmap_spin);
++	if (p == NULL) {
++		atomic_add_long(&hammer2_rz_acc_miss, 1);
++		p = kmalloc(hmp->raid_config.stripe_unit, M_HAMMER2,
++			    M_WAITOK);
++	}
++	return p;
++}
++
++static void
++hammer2_raid6_acc_put(hammer2_dev_t *hmp, void *p)
++{
++	int max = hammer2_rz_acc_pool;
++
++	if (p == NULL)
++		return;
++	if (max > HAMMER2_ACCPOOL_MAX)
++		max = HAMMER2_ACCPOOL_MAX;
++	hammer2_spin_ex(&hmp->stripe_bitmap_spin);
++	if (hmp->accpool_n < max) {
++		hmp->accpool[hmp->accpool_n++] = p;
++		p = NULL;
++	}
++	hammer2_spin_unex(&hmp->stripe_bitmap_spin);
++	if (p)
++		kfree(p, M_HAMMER2);
 +}
 +
 +void
@@ -12005,10 +12403,14 @@ index 85a9d08..d7e8502 100644
 +		RB_REMOVE(hammer2_orow_tree, &hmp->open_rows_tree, r);
 +		if (hmp->stripe_open)
 +			clrbit(hmp->stripe_open, r->row_id);
++		if (r->p_acc)
++			kfree(r->p_acc, M_HAMMER2);
++		if (r->q_acc)
++			kfree(r->q_acc, M_HAMMER2);
 +		for (d = 0; d < HAMMER2_MAX_VOLUMES; d++) {
-+			if (r->col_data[d]) {
-+				kfree(r->col_data[d], M_HAMMER2);
-+				r->col_data[d] = NULL;
++			if (r->drop_data[d]) {
++				kfree(r->drop_data[d], M_HAMMER2);
++				r->drop_data[d] = NULL;
 +			}
 +			if (r->sub[d]) {
 +				/* tickets outstanding: a leak, drop the pin */
@@ -12019,26 +12421,32 @@ index 85a9d08..d7e8502 100644
 +		kfree(r, M_HAMMER2);
 +	}
 +	TAILQ_INIT(&hmp->open_rows_pack);
++	while (hmp->accpool_n > 0)
++		kfree(hmp->accpool[--hmp->accpool_n], M_HAMMER2);
 +	hmp->sc_open = NULL;
 +	hmp->open_rows_count = 0;
 +	hmp->open_rows_inited = 0;
 +}
 +
 +/*
-+ * Write a row: zero the data columns no chain reserved, write the
-+ * columns putblk dropped, then P/Q over cols[].  Called without
-+ * stripe_bitmap_spin; sleeps.
++ * Write a row: zero the data columns no chain reserved (and the ones
++ * released, zero_mask), write the columns putblk dropped, then the
++ * folded P/Q.  Called without stripe_bitmap_spin; sleeps.
 + *
 + * Returns 1 if the row's parity writes were handed to the parity reaper
 + * (async_seal), which then owns the row's rz_sealing reference; else 0,
 + * and everything is on the media.
 + */
 +static int
-+hammer2_raid6_row_io(hammer2_dev_t *hmp, hammer2_off_t phys_off,
-+		     uint64_t row_id, uint32_t alloc_mask, uint32_t dropped,
-+		     int p_disk, int q_disk, hammer2_row_col_t *cols,
-+		     int ncols, size_t bytes)
++hammer2_raid6_row_io(hammer2_dev_t *hmp, struct hammer2_open_row *r)
 +{
++	hammer2_off_t phys_off = r->phys_off;
++	uint64_t row_id = r->row_id;
++	uint32_t alloc_mask = r->alloc_mask & ~r->zero_mask;
++	int p_disk = r->p_disk;
++	int q_disk = r->q_disk;
++	size_t bytes = r->bytes;
++	int ncols = r->n_alloc;
 +	void *zbuf = NULL;
 +	struct buf *zbps[HAMMER2_MAX_VOLUMES];
 +	int ndisks = hmp->raid_config.ndisks;
@@ -12150,11 +12558,10 @@ index 85a9d08..d7e8502 100644
 +		 * here if that disk now takes writes: it is being rebuilt,
 +		 * or it came back online since the putblk.
 +		 */
-+		for (i = 0; i < ncols; i++) {
++		for (d = 0; d < ndisks; d++) {
 +			int werr;
 +
-+			d = cols[i].disk_idx;
-+			if ((dropped & (1U << d)) == 0)
++			if (r->drop_data[d] == NULL)
 +				continue;
 +			if (!hammer2_raid6_disk_writable(hmp, d))
 +				continue;
@@ -12164,18 +12571,18 @@ index 85a9d08..d7e8502 100644
 +			HAMMER2_RSTAT_WR(hmp, d, HAMMER2_RSC_DATA, bytes);
 +			werr = hammer2_io_raid6_write_nowait(
 +			    hmp->volumes[d].dev->devvp, phys_off,
-+			    cols[i].data, (int)bytes);
++			    r->drop_data[d], (int)bytes);
 +			if (werr)
 +				hammer2_raid6_write_failed(hmp, d, werr);
 +		}
 +
 +		/*
-+		 * write_row auto-fails a member whose P/Q write fails; an
++		 * write_pq auto-fails a member whose P/Q write fails; an
 +		 * error back means redundancy is exhausted, which
 +		 * auto_fail_disk has already reported.
 +		 */
-+		(void)hammer2_io_raid6_write_row(hmp, phys_off, cols,
-+						 ncols, bytes, pe);
++		(void)hammer2_io_raid6_write_pq(hmp, phys_off, r->p_acc,
++						r->q_acc, bytes, pe);
 +
 +		for (i = 0; i < nz; i++) {
 +			int werr = hammer2_bwrite_wait(zbps[i]);
@@ -12200,8 +12607,8 @@ index 85a9d08..d7e8502 100644
 +
 +/*
 + * Take a row off every list and index.  Caller holds stripe_bitmap_spin.
-+ * The row's entry is free for the caller to reuse; its columns stay in
-+ * col_data[] for hammer2_raid6_row_write_free().
++ * The row's entry is free for the caller to reuse; its P/Q and dropped
++ * columns stay in it for hammer2_raid6_row_write_free().
 + */
 +static void
 +hammer2_raid6_open_row_unlink_locked(hammer2_dev_t *hmp,
@@ -12220,36 +12627,81 @@ index 85a9d08..d7e8502 100644
 +}
 +
 +/*
-+ * Write an unlinked row's columns and P/Q, free the columns and the
++ * A column was put twice (rz_put_anomaly), so p_acc/q_acc hold a stale
++ * copy of it: recompute them from the columns as they will be on the
++ * media, i.e. the buffer cache (each column's latest put was bdwrite'n
++ * there) or drop_data for a column putblk did not write.  Best effort:
++ * a column that cannot be read is left out and counted.  The row is
++ * unlinked, so nothing folds into it any more.
++ */
++static void
++hammer2_raid6_row_refold(hammer2_dev_t *hmp, struct hammer2_open_row *r)
++{
++	size_t bytes = r->bytes;
++	struct buf *bp;
++	const void *src;
++	uint8_t coef;
++	int first = 1;
++	int d, error;
++
++	atomic_add_long(&hammer2_rz_refold, 1);
++	if (r->p_acc == NULL)
++		r->p_acc = hammer2_raid6_acc_get(hmp);
++	if (r->q_acc == NULL)
++		r->q_acc = hammer2_raid6_acc_get(hmp);
++	bzero(r->p_acc, bytes);
++	bzero(r->q_acc, bytes);
++	for (d = 0; d < hmp->raid_config.ndisks; d++) {
++		if ((r->done_mask & ~r->zero_mask & (1U << d)) == 0)
++			continue;
++		bp = NULL;
++		src = r->drop_data[d];
++		if (src == NULL) {
++			if (hmp->volumes[d].dev == NULL ||
++			    hmp->volumes[d].dev->devvp == NULL) {
++				atomic_add_long(&hammer2_rz_refold_err, 1);
++				continue;
++			}
++			error = bread(hmp->volumes[d].dev->devvp,
++				      r->phys_off, (int)bytes, &bp);
++			if (error) {
++				brelse(bp);
++				atomic_add_long(&hammer2_rz_refold_err, 1);
++				continue;
++			}
++			src = bp->b_data;
++		}
++		coef = hammer2_gf_exp[hammer2_raid6_lcol(d, r->p_disk,
++		    r->q_disk, r->ndata) % 255];
++		hammer2_raid6_mul(r->p_acc, src, bytes, 1, !first);
++		hammer2_raid6_mul(r->q_acc, src, bytes, coef, !first);
++		first = 0;
++		if (bp)
++			bqrelse(bp);
++	}
++	r->nfolded = first ? 0 : 1;
++	r->refold = 0;
++}
++
++/*
++ * Write an unlinked row's columns and P/Q, free its buffers and the
 + * row.  Called without the spin; sleeps.
 + */
 +static void
 +hammer2_raid6_row_write_free(hammer2_dev_t *hmp, struct hammer2_open_row *r)
 +{
-+	hammer2_row_col_t cols[HAMMER2_MAX_VOLUMES];
-+	void *to_free[HAMMER2_MAX_VOLUMES];
-+	int ncols = 0;
 +	int handed;
-+	int d, i;
++	int d;
 +
++	if (r->refold || hammer2_rz_refold_test)
++		hammer2_raid6_row_refold(hmp, r);
++	handed = hammer2_raid6_row_io(hmp, r);
++	hammer2_raid6_acc_put(hmp, r->p_acc);
++	hammer2_raid6_acc_put(hmp, r->q_acc);
 +	for (d = 0; d < hmp->raid_config.ndisks; d++) {
-+		if ((r->alloc_mask & (1U << d)) == 0)
-+			continue;
-+		if (r->col_data[d] == NULL)
-+			continue;
-+		cols[ncols].disk_idx = d;
-+		cols[ncols].data = r->col_data[d];
-+		cols[ncols].bytes = r->bytes;
-+		to_free[ncols] = r->col_data[d];
-+		r->col_data[d] = NULL;
-+		ncols++;
++		if (r->drop_data[d])
++			kfree(r->drop_data[d], M_HAMMER2);
 +	}
-+	handed = hammer2_raid6_row_io(hmp, r->phys_off, r->row_id,
-+				      r->alloc_mask, r->dropped_mask,
-+				      r->p_disk, r->q_disk, cols, ncols,
-+				      r->bytes);
-+	for (i = 0; i < ncols; i++)
-+		kfree(to_free[i], M_HAMMER2);
 +	kfree(r, M_HAMMER2);
 +	if (!handed)
 +		atomic_add_int(&hmp->rz_sealing, -1);
@@ -12271,20 +12723,12 @@ index 85a9d08..d7e8502 100644
 +}
 +
 +/*
-+ * Every reserved column of the row has its data.  alloc_mask is 32
-+ * bits: loop over the array's disks, not HAMMER2_MAX_VOLUMES, or the
-+ * shift wraps and a col_data[] past the array counts as missing.
++ * Every reserved column of the row is folded and its buffer disposed.
 + */
 +static int
 +hammer2_raid6_row_complete(hammer2_dev_t *hmp, struct hammer2_open_row *r)
 +{
-+	int d;
-+
-+	for (d = 0; d < hmp->raid_config.ndisks; d++) {
-+		if ((r->alloc_mask & (1U << d)) && r->col_data[d] == NULL)
-+			return 0;
-+	}
-+	return 1;
++	return (r->alloc_mask & ~r->done_mask) == 0;
 +}
 +
 +/*
@@ -12376,7 +12820,7 @@ index 85a9d08..d7e8502 100644
 +	 * TAILQ-backed tracker — never force-seal.  Each new row
 +	 * has its own entry; entries are freed at seal time.
 +	 * Memory is bounded by (in-flight rows) × (per-entry metadata
-+	 * + per-col_data buffer); typical TXG flushes drain everything
++	 * + P/Q accumulators); typical TXG flushes drain everything
 +	 * via hammer2_raid6_seal_all_open_rows.
 +	 */
 +	r->phys_off   = phys_off;
@@ -12426,37 +12870,27 @@ index 85a9d08..d7e8502 100644
 +	if (isset(hmp->stripe_open, slot)) {
 +		r = hammer2_raid6_open_row_find(hmp, slot);
 +		if (r)
-+			arrived = (r->col_data[bref->copyid] != NULL);
++			arrived = (r->put_mask >> bref->copyid) & 1;
 +	}
 +	hammer2_spin_unex(&hmp->stripe_bitmap_spin);
 +	return arrived;
 +}
 +
 +/*
-+ * Putblk → open_row sink.  Takes ownership of `data` (kfree'd when
-+ * row seals).  If every reserved col then has its data and the row is
-+ * full, seal it; a complete row of an older generation wakes the flush.
++ * The open row holding the column at phys_off; panics if there is none.
++ * Every chain that makes it through stripe_alloc has a row registered
++ * before its bp's putblk can fold, and a row leaves the list only once
++ * all its reserved columns are done.  A miss means a chain bypassed the
++ * allocator's register path, or put again after its row sealed, and we
++ * would otherwise silently drop its bytes from P/Q.  Caller holds
++ * stripe_bitmap_spin; it is released before the panic.
 + */
-+void
-+hammer2_raid6_open_row_add_data(hammer2_dev_t *hmp, hammer2_off_t phys_off,
-+				int disk_idx, void *data, size_t bytes,
-+				int dropped)
++static struct hammer2_open_row *
++hammer2_raid6_open_row_get_locked(hammer2_dev_t *hmp, hammer2_off_t phys_off,
++				  int disk_idx, size_t bytes)
 +{
 +	struct hammer2_open_row *r;
-+	void *to_free = NULL;
-+	int wake = 0;
 +
-+	/*
-+	 * Every chain that makes it through stripe_alloc has a row
-+	 * registered before its bp's putblk can fire add_data, and a
-+	 * row leaves the list only once all its reserved cols have
-+	 * arrived.  A miss means a chain bypassed the allocator's
-+	 * register path, or putblk'd again after its row sealed, and
-+	 * we'd otherwise silently drop its bytes from P/Q.
-+	 */
-+	KKASSERT(hmp->open_rows_inited);
-+
-+	hammer2_spin_ex(&hmp->stripe_bitmap_spin);
 +	r = hammer2_raid6_open_row_find(hmp, hammer2_raid6_slot(phys_off,
 +					     hmp->raid_config.stripe_unit));
 +	if (r == NULL) {
@@ -12465,44 +12899,144 @@ index 85a9d08..d7e8502 100644
 +		      "disk %d", (uintmax_t)phys_off, disk_idx);
 +	}
 +	KKASSERT(r->phys_off == phys_off && r->bytes == bytes);
++	KKASSERT(disk_idx >= 0 && disk_idx < hmp->raid_config.ndisks);
 +	KKASSERT(r->alloc_mask & (1U << disk_idx));
++	return r;
++}
 +
-+	/*
-+	 * A column is put once.  chain_modify gives a chain whose column
-+	 * has arrived a fresh slot (hammer2_raid6_col_arrived), so a second
-+	 * put here means a dio dirtied again without a modify; the latest
-+	 * copy wins, which is only right while the row stays open, and it
-+	 * is counted (vfs.hammer2.rz_put_anomaly).  kfree the old copy
-+	 * after the spinlock is released: it can sleep on the kernel map.
-+	 */
-+	to_free = r->col_data[disk_idx];
-+	if (to_free)
++/*
++ * Putblk, first half (S3): fold the column at src (the dirty buffer,
++ * before putblk disposes of it) into the row's P/Q.  No copy is kept
++ * unless the column is dropped (its disk failed, putblk will not write
++ * it): row_io writes that copy if the disk takes writes again.
++ *
++ * Folds into one row are serialized by r->folding; the fold itself runs
++ * without the spinlock.  The row cannot seal meanwhile: the column is
++ * not done until hammer2_raid6_open_row_put_done(), which the caller
++ * must call after disposing of the buffer.
++ *
++ * A column is put once.  chain_modify gives a chain whose column has
++ * arrived a fresh slot (hammer2_raid6_col_arrived), so a second put
++ * means a dio dirtied again without a modify.  Its old bytes are
++ * already in P/Q and cannot be taken out, so the row is marked for a
++ * refold at the seal, which is only right while the row stays open; it
++ * is counted (vfs.hammer2.rz_put_anomaly).
++ */
++void
++hammer2_raid6_open_row_fold(hammer2_dev_t *hmp, hammer2_off_t phys_off,
++			    int disk_idx, const void *src, size_t bytes,
++			    int dropped)
++{
++	struct hammer2_open_row *r;
++	struct timespec ts0, ts1;
++	uint32_t bit = 1U << disk_idx;
++	void *copy = NULL;
++	void *old;
++	uint8_t coef;
++	int first;
++
++	KKASSERT(hmp->open_rows_inited);
++	if (dropped) {
++		copy = kmalloc(bytes, M_HAMMER2, M_WAITOK);
++		bcopy(src, copy, bytes);
++	}
++
++	hammer2_spin_ex(&hmp->stripe_bitmap_spin);
++	r = hammer2_raid6_open_row_get_locked(hmp, phys_off, disk_idx, bytes);
++	old = r->drop_data[disk_idx];
++	r->drop_data[disk_idx] = copy;
++	if (r->put_mask & bit) {
 +		hammer2_rz_put_anomaly++;
-+	r->col_data[disk_idx] = data;
-+	if (dropped)
-+		r->dropped_mask |= 1U << disk_idx;
-+	else
-+		r->dropped_mask &= ~(1U << disk_idx);
-+
-+	/*
-+	 * A full row seals here.  A row of an older generation is sealed
-+	 * by the flush, which is told when its last column has arrived.
-+	 */
-+	if (hammer2_raid6_row_complete(hmp, r)) {
-+		if (r->gen != hmp->rz_gen && hmp->rz_gen_waiting)
-+			wake = 1;
-+		if (r->n_alloc >= r->ndata) {
-+			hammer2_rz_seal_full++;
-+			atomic_add_64(&hmp->rs_seal_full, 1);
-+			hammer2_raid6_seal_row_locked_to_unlocked(hmp, r);
++		r->refold = 1;
++		r->zero_mask &= ~bit;	/* a released column put after all */
++		r->done_mask &= ~bit;	/* until this put's put_done */
++		hammer2_spin_unex(&hmp->stripe_bitmap_spin);
++		if (old)
++			kfree(old, M_HAMMER2);
++		return;
++	}
++	r->put_mask |= bit;
++	if (r->folding) {
++		hammer2_rz_fold_wait++;
++		while (r->folding) {
++			r->fold_waiters++;
++			ssleep(&r->folding, &hmp->stripe_bitmap_spin, 0,
++			       "h2fold", 0);
++			r->fold_waiters--;
 +		}
 +	}
++	r->folding = 1;
++	first = (r->nfolded == 0);
 +	hammer2_spin_unex(&hmp->stripe_bitmap_spin);
++	KKASSERT(old == NULL);
 +
++	/* only the folder touches p_acc/q_acc, and the row stays open */
++	if (r->p_acc == NULL)
++		r->p_acc = hammer2_raid6_acc_get(hmp);
++	if (r->q_acc == NULL)
++		r->q_acc = hammer2_raid6_acc_get(hmp);
++	nanouptime(&ts0);
++	coef = hammer2_gf_exp[hammer2_raid6_lcol(disk_idx, r->p_disk,
++						 r->q_disk, r->ndata) % 255];
++	hammer2_raid6_mul(r->p_acc, src, bytes, 1, !first);
++	hammer2_raid6_mul(r->q_acc, src, bytes, coef, !first);
++	nanouptime(&ts1);
++	atomic_add_long(&hammer2_rz_fold_ns,
++	    (long)((ts1.tv_sec - ts0.tv_sec) * 1000000000L +
++		   (ts1.tv_nsec - ts0.tv_nsec)));
++	atomic_add_long(&hammer2_rz_fold_cols, 1);
++
++	hammer2_spin_ex(&hmp->stripe_bitmap_spin);
++	r->nfolded++;
++	r->folding = 0;
++	if (r->fold_waiters)
++		wakeup_one(&r->folding);
++	hammer2_spin_unex(&hmp->stripe_bitmap_spin);
++}
++
++/*
++ * A column of r is done.  If every reserved column is then done and the
++ * row is full, seal it; a complete row of an older generation is left
++ * to the flush, which is woken.  Called with stripe_bitmap_spin held,
++ * which may be dropped and re-acquired around the seal; r must not be
++ * used after this returns.
++ */
++static void
++hammer2_raid6_col_done_locked(hammer2_dev_t *hmp, struct hammer2_open_row *r,
++			      int *wakep)
++{
++	if (!hammer2_raid6_row_complete(hmp, r))
++		return;
++	if (r->gen != hmp->rz_gen && hmp->rz_gen_waiting)
++		*wakep = 1;
++	if (r->n_alloc >= r->ndata) {
++		hammer2_rz_seal_full++;
++		atomic_add_64(&hmp->rs_seal_full, 1);
++		hammer2_raid6_seal_row_locked_to_unlocked(hmp, r);
++	}
++}
++
++/*
++ * Putblk, second half: the column's buffer has been disposed (bdwrite'n
++ * or, if dropped, released).  Mark it done and seal the row if that
++ * completes it.
++ */
++void
++hammer2_raid6_open_row_put_done(hammer2_dev_t *hmp, hammer2_off_t phys_off,
++				int disk_idx)
++{
++	struct hammer2_open_row *r;
++	int wake = 0;
++
++	hammer2_spin_ex(&hmp->stripe_bitmap_spin);
++	r = hammer2_raid6_open_row_get_locked(hmp, phys_off, disk_idx,
++					      hmp->raid_config.stripe_unit);
++	KKASSERT(r->put_mask & (1U << disk_idx));
++	r->done_mask |= 1U << disk_idx;
++	hammer2_raid6_col_done_locked(hmp, r, &wake);
++	hammer2_spin_unex(&hmp->stripe_bitmap_spin);
 +	if (wake)
 +		wakeup(&hmp->open_rows);
-+	if (to_free)
-+		kfree(to_free, M_HAMMER2);
 +}
 +
 +/*
@@ -12519,28 +13053,26 @@ index 85a9d08..d7e8502 100644
 +			  int disk_idx)
 +{
 +	struct hammer2_open_row *r;
-+	void *zero;
-+	size_t bytes;
-+	int need = 0;
++	uint32_t bit;
++	int wake = 0;
 +
-+	if (!hmp->open_rows_inited || disk_idx < 0)
++	if (!hmp->open_rows_inited || disk_idx < 0 ||
++	    disk_idx >= hmp->raid_config.ndisks)
 +		return;
-+	bytes = hmp->raid_config.stripe_unit;
-+	zero = kmalloc(bytes, M_HAMMER2, M_WAITOK | M_ZERO);
++	bit = 1U << disk_idx;
 +	hammer2_spin_ex(&hmp->stripe_bitmap_spin);
 +	r = hammer2_raid6_open_row_find(hmp, hammer2_raid6_slot(phys_off,
-+					     bytes));
-+	if (r)
-+		need = ((r->alloc_mask & (1U << disk_idx)) &&
-+			r->col_data[disk_idx] == NULL);
-+	hammer2_spin_unex(&hmp->stripe_bitmap_spin);
-+	if (need) {
++					     hmp->raid_config.stripe_unit));
++	if (r && (r->alloc_mask & bit) && (r->put_mask & bit) == 0) {
 +		hammer2_rz_col_released++;
-+		hammer2_raid6_open_row_add_data(hmp, phys_off, disk_idx,
-+						zero, bytes, 1);
-+	} else {
-+		kfree(zero, M_HAMMER2);
++		r->put_mask |= bit;
++		r->zero_mask |= bit;
++		r->done_mask |= bit;
++		hammer2_raid6_col_done_locked(hmp, r, &wake);
 +	}
++	hammer2_spin_unex(&hmp->stripe_bitmap_spin);
++	if (wake)
++		wakeup(&hmp->open_rows);
 +}
 +
 +/*
@@ -12643,7 +13175,7 @@ index 85a9d08..d7e8502 100644
 +
 +			for (d = 0; d < hmp->raid_config.ndisks; d++) {
 +				if ((stuck->alloc_mask & (1U << d)) &&
-+				    stuck->col_data[d] == NULL)
++				    (stuck->done_mask & (1U << d)) == 0)
 +					pend |= 1U << d;
 +			}
 +			hammer2_rz_gen_wait_fail++;
@@ -13277,7 +13809,7 @@ index 85a9d08..d7e8502 100644
 +	hammer2_spin_ex(&hmp->stripe_bitmap_spin);
 +	r = isset(hmp->stripe_open, slot) ?
 +	    hammer2_raid6_open_row_find(hmp, slot) : NULL;
-+	if (r == NULL || r->col_data[d] != NULL) {
++	if (r == NULL || (r->put_mask & (1U << d))) {
 +		hammer2_spin_unex(&hmp->stripe_bitmap_spin);
 +		return 1;
 +	}
@@ -13493,6 +14025,8 @@ index 85a9d08..d7e8502 100644
 +	long nfixed = 0;
 +	long nrows = 0;
 +	long ncols = 0;
++	long nheld = 0;
++	uint8_t *dmap = NULL;
 +
 +	if (hmp->stripe_bf_complete == 0) {
 +		hammer2_spin_ex(&hmp->stripe_bitmap_spin);
@@ -13502,6 +14036,16 @@ index 85a9d08..d7e8502 100644
 +			"space map unchanged\n");
 +		return;
 +	}
++
++	/*
++	 * Discard (vfs.hammer2.discard): rows this pass frees stay
++	 * allocated in the map, marked in dmap, until their deletes are
++	 * done; see hammer2_raid6_discard().
++	 */
++	if (hammer2_discard && hmp->raid_nfailed == 0 &&
++	    hmp->rebuild_active == 0 && hmp->ronly == 0)
++		dmap = kmalloc(hmp->stripe_bitmap_size, M_HAMMER2,
++			       M_WAITOK | M_ZERO);
 +
 +	for (base = 0; base < nslots; base += HAMMER2_SM_PAGE_SLOTS) {
 +		end = base + HAMMER2_SM_PAGE_SLOTS;
@@ -13542,10 +14086,15 @@ index 85a9d08..d7e8502 100644
 +				continue;
 +			}
 +			if (isset(hmp->stripe_bf_staged, slot)) {
-+				clrbit(hmp->stripe_bitmap, slot);
-+				hmp->rz_free_epoch++;
 +				clrbit(hmp->stripe_bf_staged, slot);
-+				hammer2_raid6_sm_touch(hmp, slot);
++				if (dmap && hammer2_raid6_slot_is_data(hmp, slot)) {
++					setbit(dmap, slot);
++					++nheld;
++				} else {
++					clrbit(hmp->stripe_bitmap, slot);
++					hmp->rz_free_epoch++;
++					hammer2_raid6_sm_touch(hmp, slot);
++				}
 +				++nfreed;
 +			} else {
 +				setbit(hmp->stripe_bf_staged, slot);
@@ -13575,13 +14124,193 @@ index 85a9d08..d7e8502 100644
 +		"%ld reclaimed; %ld rows live, %ld columns live, "
 +		"%ld dead\n", nfreed, nstaged, nfixed, nrows, ncols,
 +		hammer2_rz_bf_cols_dead);
++	if (dmap) {
++		if (nheld)
++			hammer2_raid6_discard(hmp, dmap);
++		kfree(dmap, M_HAMMER2);
++	}
++}
++
++/*
++ * Return 1 if member d takes deletes.  A zero-length DAIOCTRIM is the
++ * query: da(4) answers 0 when it has a delete method (UNMAP or ATA
++ * TRIM), EOPNOTSUPP when not, and other drivers ENOTTY.  Only da(4) is
++ * asked to delete, so a driver that does not handle BUF_CMD_FREEBLKS
++ * (virtio_blk asserts on it) never sees one.
++ */
++static int
++hammer2_raid6_discard_ok(hammer2_dev_t *hmp, int d)
++{
++	off_t del[2] = { 0, 0 };
++	struct vnode *devvp;
++
++	if (hmp->raid_failed[d] || !hammer2_raid6_disk_writable(hmp, d) ||
++	    hmp->volumes[d].dev == NULL ||
++	    (devvp = hmp->volumes[d].dev->devvp) == NULL)
++		return 0;
++	return (VOP_IOCTL(devvp, DAIOCTRIM, (void *)del, 0, curthread->td_ucred,
++			  NULL) == 0);
++}
++
++/*
++ * Return 1 if a member has a delayed write cached for one of the rows
++ * [phys, phys + n * su): something still means to write there, so the
++ * rows are not discarded.  A clean cached buffer is harmless: a reused
++ * row is written whole (data, zeroed unused columns, P/Q) from memory.
++ */
++static int
++hammer2_raid6_discard_busy(hammer2_dev_t *hmp, hammer2_off_t phys,
++			   uint64_t n)
++{
++	uint64_t su = hmp->raid_config.stripe_unit;
++	struct buf *bp;
++	uint64_t i;
++	int d;
++
++	for (d = 0; d < hmp->raid_config.ndisks; d++) {
++		if (hmp->volumes[d].dev == NULL ||
++		    hmp->volumes[d].dev->devvp == NULL)
++			continue;
++		for (i = 0; i < n; i++) {
++			bp = findblk(hmp->volumes[d].dev->devvp,
++				     phys + i * su, FINDBLK_TEST);
++			if (bp && (bp->b_flags & B_DELWRI))
++				return 1;
++		}
++	}
++	return 0;
++}
++
++/*
++ * Delete the rows a bulkfree pass just freed (dmap) on every member,
++ * then hand them to the allocator.  Design: oct-review.md section 13.
++ *
++ * A row is one stripe_unit at the same offset on every member: its P, Q
++ * and data columns.  Once the whole row is free nothing in any column is
++ * needed, so the member range of a run of free rows is simply
++ * [phys, phys + run * su) on each disk, whatever the P/Q rotation.
++ * Reserved and metadata areas are never data slots, so they break runs.
++ *
++ * The rows stay set in the stripe bitmap until their deletes have
++ * completed, so the allocator cannot hand one out while a delete for it
++ * is in flight (which would destroy the new data).  Called with bflock
++ * held at the end of a pass, so no other pass runs.  Rows that cannot
++ * be deleted (a member failed or is rebuilding, unmount, the sysctl
++ * turned off, a delayed write still cached) are released without a
++ * delete.  Rate limited by vfs.hammer2.discard_rate.
++ */
++void
++hammer2_raid6_discard(hammer2_dev_t *hmp, uint8_t *dmap)
++{
++	uint64_t su = hmp->raid_config.stripe_unit;
++	uint64_t nslots = hmp->stripe_num_slots;
++	int ndisks = hmp->raid_config.ndisks;
++	struct buf *bps[HAMMER2_MAX_VOLUMES];
++	int can[HAMMER2_MAX_VOLUMES];
++	hammer2_off_t phys;
++	uint64_t slot, run, i, batch;
++	long nrows = 0, ncmds = 0, nerr = 0, nskip = 0;
++	int d, go, nmem = 0, nmem0;
++
++	for (d = 0; d < ndisks; d++) {
++		can[d] = hammer2_raid6_discard_ok(hmp, d);
++		nmem += can[d];
++	}
++	nmem0 = nmem;
++	batch = hammer2_discard_batch > 0 ? hammer2_discard_batch : 1;
++	if (batch * su > 0x40000000)		/* b_bcount is an int */
++		batch = 0x40000000 / su;
++
++	for (slot = 0; slot < nslots; slot += run) {
++		run = 1;
++		if (isclr(dmap, slot))
++			continue;
++		while (slot + run < nslots && run < batch &&
++		       isset(dmap, slot + run))
++			run++;
++		phys = HAMMER2_ZONE_SEG64 + slot * su;
++
++		go = (nmem > 0 && hammer2_discard && hmp->raid_abort == 0 &&
++		      hmp->raid_nfailed == 0 && hmp->rebuild_active == 0);
++		if (go) {
++			for (i = 0; i < run; i++)
++				hammer2_pq_wait_slot(hmp, phys + i * su);
++			/* keeps a scrub repair (exclusive) out meanwhile */
++			lockmgr(&hmp->rebuild_lk, LK_SHARED);
++			if (hammer2_raid6_discard_busy(hmp, phys, run)) {
++				lockmgr(&hmp->rebuild_lk, LK_RELEASE);
++				go = 0;
++			}
++		}
++		if (go) {
++			for (d = 0; d < ndisks; d++) {
++				struct buf *bp;
++
++				bps[d] = NULL;
++				if (!can[d])
++					continue;
++				bp = getpbuf(NULL);
++				bp->b_cmd = BUF_CMD_FREEBLKS;
++				bp->b_bio1.bio_offset = phys;
++				bp->b_bcount = (int)(run * su);
++				bp->b_bio1.bio_flags |= BIO_SYNC;
++				bp->b_bio1.bio_done = biodone_sync;
++				bps[d] = bp;
++				vn_strategy(hmp->volumes[d].dev->devvp,
++					    &bp->b_bio1);
++			}
++			for (d = 0; d < ndisks; d++) {
++				struct buf *bp = bps[d];
++
++				if (bp == NULL)
++					continue;
++				biowait(&bp->b_bio1, "h2disc");
++				if (bp->b_flags & B_ERROR) {
++					++nerr;
++					if (bp->b_error == EOPNOTSUPP) {
++						can[d] = 0;
++						--nmem;
++					}
++				} else {
++					++ncmds;
++				}
++				relpbuf(bp, NULL);
++			}
++			lockmgr(&hmp->rebuild_lk, LK_RELEASE);
++			nrows += run;
++		} else {
++			nskip += run;
++		}
++
++		hammer2_spin_ex(&hmp->stripe_bitmap_spin);
++		for (i = 0; i < run; i++) {
++			clrbit(hmp->stripe_bitmap, slot + i);
++			hammer2_raid6_sm_touch(hmp, slot + i);
++		}
++		hmp->rz_free_epoch++;
++		hammer2_spin_unex(&hmp->stripe_bitmap_spin);
++
++		if (go && hammer2_discard_rate > 0) {
++			int ticks = (int)(run * hz / hammer2_discard_rate);
++
++			if (ticks > 0)
++				tsleep(&hmp->raid_abort, 0, "h2drate", ticks);
++		}
++	}
++	hammer2_rz_discard_rows += nrows;
++	hammer2_rz_discard_cmds += ncmds;
++	hammer2_rz_discard_errors += nerr;
++	hammer2_rz_discard_skipped += nskip;
++	kprintf("hammer2: v3 discard: %ld rows on %d members, %ld commands, "
++		"%ld errors, %ld rows skipped\n", nrows, nmem0, ncmds, nerr,
++		nskip);
 +}
 diff --git a/sys/vfs/hammer2/hammer2_raid6.c b/sys/vfs/hammer2/hammer2_raid6.c
 new file mode 100644
-index 0000000..1659f92
+index 0000000..dc51e20
 --- /dev/null
 +++ b/sys/vfs/hammer2/hammer2_raid6.c
-@@ -0,0 +1,1418 @@
+@@ -0,0 +1,1388 @@
 +/*
 + * Copyright (c) 2024 The DragonFly Project.  All rights reserved.
 + *
@@ -14211,27 +14940,22 @@ index 0000000..1659f92
 +}
 +
 +/*
-+ * RAIDZ2-native (v3) parity write: compute P and Q from scratch over a
-+ * row of data columns and write all parity columns.
++ * RAIDZ2-native (v3) parity write: write a row's P and Q columns.
 + *
-+ * Each row at per-disk offset phys_off can hold up to ndata independent
-+ * data columns (one per data-eligible disk).  Multi-column rows are 6C
-+ * packing; today's allocator gives one column per row so cols[]/ncols
-+ * is typically {single col, 1} but the API takes the row as a whole.
++ * The open row has folded each data column into p_src/q_src as it
++ * arrived (S3, hammer2_raid6_open_row_fold), so this only copies them
++ * into the parity buffers.  NULL means zero (no column was folded).
 + *
-+ * COW invariant: a row is written exactly once, in one TXG.  All cols
-+ * that aren't in the cols[] array are zero on disk (slot just
-+ * allocated), so P/Q computed over `cols + zeros` is correct without
-+ * any prior reads.  No RMW.
++ * COW invariant: a row is written exactly once, in one TXG.  Data
++ * columns no chain reserved are zero-written by the caller, so P/Q over
++ * the folded columns match the media.  No RMW.
 + *
 + * phys_off is the per-disk physical column offset for this row (same
-+ * on every disk).  Each col carries (disk_idx, data, bytes).  bytes
-+ * must equal stripe_unit for every column.
++ * on every disk); bytes must equal stripe_unit.
 + *
 + * Writes P and Q synchronously (bwrite); a past attempt at bawrite
 + * here deadlocked the buffer cache under virtio-blk load (accumulation
-+ * outran completions).  Async P/Q is a follow-up perf task gated on
-+ * runningbufspace throttling.
++ * outran completions).
 + *
 + * A failed P or Q write goes to hammer2_raid6_write_failed(), which
 + * auto-fails that member.  Returns 0 if the row is written or degraded
@@ -14243,94 +14967,69 @@ index 0000000..1659f92
 + * returned.
 + */
 +int
-+hammer2_io_raid6_write_row(hammer2_dev_t *hmp, hammer2_off_t phys_off,
-+			   const hammer2_row_col_t *cols, int ncols,
-+			   size_t bytes, struct hammer2_pq_ent *pe)
++hammer2_io_raid6_write_pq(hammer2_dev_t *hmp, hammer2_off_t phys_off,
++			  const void *p_src, const void *q_src,
++			  size_t bytes, struct hammer2_pq_ent *pe)
 +{
 +	hammer2_raid_config_t *rc = &hmp->raid_config;
 +	int ndisks = rc->ndisks;
-+	int ndata = rc->ndata;
 +	uint64_t stripe_unit = rc->stripe_unit;
 +	uint64_t stripe_slot;
 +	int p_disk, q_disk;
 +	hammer2_volume_t *vol;
 +	struct buf *pbp = NULL, *qbp = NULL;
 +	uint8_t *p_mem = NULL, *q_mem = NULL;
-+	uint8_t *p_dst = NULL;
-+	uint8_t *q_dst = NULL;
 +	struct timespec ts0, ts1;
 +	int error = 0;
-+	int c;
 +
 +	KKASSERT(hmp->raid_type == HAMMER2_RAID_TYPE_RAID6);
 +	KKASSERT(bytes == (size_t)stripe_unit);
-+	KKASSERT(ncols >= 1 && ncols <= ndata);
 +
 +	stripe_slot = hammer2_raid6_slot(phys_off, stripe_unit);
 +	hammer2_raid6_pq(stripe_slot, ndisks, &p_disk, &q_disk);
 +
 +	/*
-+	 * Allocate the P column buffer up-front and accumulate XOR into it.
-+	 * Skip the disk entirely if it's failed.  A disk being rebuilt
-+	 * gets its column through a private buffer and a non-blocking
-+	 * write (the caller holds rebuild_lk; see seal_row).
++	 * Skip a failed parity disk entirely.  A disk being rebuilt gets
++	 * its column through a private buffer and a non-blocking write
++	 * (the caller holds rebuild_lk; see row_io).
 +	 */
 +	if (hammer2_raid6_disk_writable(hmp, p_disk) &&
 +	    hmp->raid_failed[p_disk]) {
-+		p_mem = kmalloc(stripe_unit, M_HAMMER2, M_WAITOK | M_ZERO);
-+		p_dst = p_mem;
++		p_mem = kmalloc(stripe_unit, M_HAMMER2, M_WAITOK);
++		if (p_src)
++			bcopy(p_src, p_mem, stripe_unit);
++		else
++			bzero(p_mem, stripe_unit);
 +	} else if (!hmp->raid_failed[p_disk]) {
 +		vol = &hmp->volumes[p_disk];
 +		pbp = getblk(vol->dev->devvp, phys_off,
 +			     stripe_unit, GETBLK_KVABIO, 0);
 +		if (pbp) {
 +			bkvasync(pbp);
-+			bzero(pbp->b_data, stripe_unit);
-+			p_dst = (uint8_t *)pbp->b_data;
++			if (p_src)
++				bcopy(p_src, pbp->b_data, stripe_unit);
++			else
++				bzero(pbp->b_data, stripe_unit);
 +		}
 +	}
 +
 +	if (hammer2_raid6_disk_writable(hmp, q_disk) &&
 +	    hmp->raid_failed[q_disk]) {
-+		q_mem = kmalloc(stripe_unit, M_HAMMER2, M_WAITOK | M_ZERO);
-+		q_dst = q_mem;
++		q_mem = kmalloc(stripe_unit, M_HAMMER2, M_WAITOK);
++		if (q_src)
++			bcopy(q_src, q_mem, stripe_unit);
++		else
++			bzero(q_mem, stripe_unit);
 +	} else if (!hmp->raid_failed[q_disk]) {
 +		vol = &hmp->volumes[q_disk];
 +		qbp = getblk(vol->dev->devvp, phys_off,
 +			     stripe_unit, GETBLK_KVABIO, 0);
 +		if (qbp) {
 +			bkvasync(qbp);
-+			bzero(qbp->b_data, stripe_unit);
-+			q_dst = (uint8_t *)qbp->b_data;
-+		}
-+	}
-+
-+	/*
-+	 * Walk the cols[] array, accumulating P and Q.
-+	 * P[i] ^= col[i];   Q[i] ^= gf_mul(2^my_col, col[i])
-+	 * Unwritten data columns are implicitly zero in memory.  The
-+	 * caller (hammer2_raid6_seal_row_locked_to_unlocked) is
-+	 * responsible for zero-writing the disk locations of any
-+	 * truly-unused data cols *before* calling write_row, so parity
-+	 * reconstruction over the on-disk bytes agrees with the
-+	 * zero-padded math here.  See docs/DEVELOPER.md §6.
-+	 */
-+	for (c = 0; c < ncols; c++) {
-+		const hammer2_row_col_t *col = &cols[c];
-+		uint8_t *src = (uint8_t *)col->data;
-+		int my_col;
-+
-+		KKASSERT(col->disk_idx != p_disk &&
-+			 col->disk_idx != q_disk);
-+
-+		my_col = hammer2_raid6_lcol(col->disk_idx, p_disk, q_disk,
-+					    ndata);
-+
-+		if (p_dst)
-+			hammer2_raid6_xor(p_dst, src, stripe_unit);
-+		if (q_dst) {
-+			hammer2_raid6_mul(q_dst, src, stripe_unit,
-+					  hammer2_gf_exp[my_col % 255], 1);
++			if (q_src)
++				bcopy(q_src, qbp->b_data, stripe_unit);
++			else
++				bzero(qbp->b_data, stripe_unit);
 +		}
 +	}
 +
@@ -15905,7 +16604,7 @@ index 32367cc..526ae18 100644
  	if (data == NULL)
  		return 0;
 diff --git a/sys/vfs/hammer2/hammer2_vfsops.c b/sys/vfs/hammer2/hammer2_vfsops.c
-index 98c8467..54216c1 100644
+index 98c8467..7363589 100644
 --- a/sys/vfs/hammer2/hammer2_vfsops.c
 +++ b/sys/vfs/hammer2/hammer2_vfsops.c
 @@ -47,7 +47,16 @@
@@ -15936,11 +16635,14 @@ index 98c8467..54216c1 100644
  int hammer2_cluster_write = 0;		/* physical write clustering */
  int hammer2_dedup_enable = 1;
  int hammer2_always_compress = 0;	/* always try to compress */
-@@ -76,6 +88,91 @@ int hammer2_dio_limit = 256;
+@@ -75,7 +87,112 @@ int hammer2_dio_count;
+ int hammer2_dio_limit = 256;
  int hammer2_bulkfree_tps = 5000;
  int hammer2_spread_workers;
++int hammer2_spread_strategy = 1;
  int hammer2_limit_saved_depth;
 +int hammer2_j2_allow_rollback = 0;	/* v3 quorum: allow rollback mount */
++int hammer2_quorum_force = 0;		/* v3 quorum: one-shot n-2 mount */
 +int hammer2_j2_rollback_max = 8;	/* v3 quorum: max TXG rollback */
 +uint32_t hammer2_inject_eio_disk_mask = 0; /* v3 EIO injection bitmask */
 +int hammer2_inject_eio_autofail = 0;	/* injected read EIO fails the disk */
@@ -15972,6 +16674,14 @@ index 98c8467..54216c1 100644
 +long hammer2_p10_dc_trigger;
 +long hammer2_p10_dc_stall;
 +long hammer2_rz_put_anomaly;
++long hammer2_rz_fold_cols;
++long hammer2_rz_fold_ns;
++long hammer2_rz_fold_wait;
++long hammer2_rz_acc_miss;
++long hammer2_rz_refold;
++long hammer2_rz_refold_err;
++int hammer2_rz_acc_pool = 32;
++int hammer2_rz_refold_test;
 +long hammer2_rz_col_released;
 +long hammer2_rz_gen_wait_fail;
 +long hammer2_rz_seal_full;
@@ -16010,6 +16720,16 @@ index 98c8467..54216c1 100644
 +u_int hammer2_comp_depth = 128;	/* > hammer2_flush_pipe (100) */
 +u_int hammer2_comp_inflight;
 +long hammer2_rz_bf_rows_freed;
++int hammer2_discard;			/* delete freed rows on the members */
++int hammer2_discard_rate = 2048;	/* rows per second, 0 = no limit */
++int hammer2_discard_batch = 256;	/* rows per delete command */
++long hammer2_rz_discard_rows;
++long hammer2_rz_discard_cmds;
++long hammer2_rz_discard_errors;
++long hammer2_rz_discard_skipped;
++int hammer2_autoreclaim_pct = 25;
++long hammer2_autoreclaim_runs;
++int hammer2_autoreclaim_debug;
 +long hammer2_rz_bf_reclaimed;
 +long hammer2_rz_bf_rows_live;
 +long hammer2_rz_bf_cols_live;
@@ -16028,8 +16748,13 @@ index 98c8467..54216c1 100644
  long hammer2_chain_allocs;
  long hammer2_limit_saved_chains;
  long hammer2_limit_dirty_chains;
-@@ -122,8 +219,17 @@ SYSCTL_INT(_vfs_hammer2, OID_AUTO, spread_workers, CTLFLAG_RW,
+@@ -120,10 +237,22 @@ SYSCTL_LONG(_vfs_hammer2, OID_AUTO, debug_inode, CTLFLAG_RW,
+ 	   &hammer2_debug_inode, 0, "");
+ SYSCTL_INT(_vfs_hammer2, OID_AUTO, spread_workers, CTLFLAG_RW,
  	   &hammer2_spread_workers, 0, "");
++SYSCTL_INT(_vfs_hammer2, OID_AUTO, spread_strategy, CTLFLAG_RW,
++	   &hammer2_spread_strategy, 0,
++	   "Spread file data I/O over all cpus (0 = the caller's cpu)");
  SYSCTL_INT(_vfs_hammer2, OID_AUTO, cluster_meta_read, CTLFLAG_RW,
  	   &hammer2_cluster_meta_read, 0, "");
 +SYSCTL_INT(_vfs_hammer2, OID_AUTO, md_3copy_upgrade, CTLFLAG_RW,
@@ -16046,7 +16771,7 @@ index 98c8467..54216c1 100644
  SYSCTL_INT(_vfs_hammer2, OID_AUTO, cluster_write, CTLFLAG_RW,
  	   &hammer2_cluster_write, 0, "");
  SYSCTL_INT(_vfs_hammer2, OID_AUTO, dedup_enable, CTLFLAG_RW,
-@@ -134,6 +240,254 @@ SYSCTL_INT(_vfs_hammer2, OID_AUTO, flush_pipe, CTLFLAG_RW,
+@@ -134,6 +263,312 @@ SYSCTL_INT(_vfs_hammer2, OID_AUTO, flush_pipe, CTLFLAG_RW,
  	   &hammer2_flush_pipe, 0, "");
  SYSCTL_INT(_vfs_hammer2, OID_AUTO, bulkfree_tps, CTLFLAG_RW,
  	   &hammer2_bulkfree_tps, 0, "");
@@ -16054,6 +16779,10 @@ index 98c8467..54216c1 100644
 +	   &hammer2_j2_allow_rollback, 0,
 +	   "v3 RAID6: allow mount to roll back when no majority at "
 +	   "the latest TXG (data between latest and majority is lost)");
++SYSCTL_INT(_vfs_hammer2, OID_AUTO, quorum_force, CTLFLAG_RW,
++	   &hammer2_quorum_force, 0,
++	   "v3 RAID6: let the next mount go ahead with only ndisks-2 members "
++	   "when the missing ones are not marked failed (one-shot)");
 +SYSCTL_INT(_vfs_hammer2, OID_AUTO, j2_rollback_max, CTLFLAG_RW,
 +	   &hammer2_j2_rollback_max, 0,
 +	   "v3 RAID6: maximum TXGs to search backwards for a "
@@ -16165,6 +16894,30 @@ index 98c8467..54216c1 100644
 +SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_put_anomaly, CTLFLAG_RD,
 +	   &hammer2_rz_put_anomaly, 0,
 +	   "v3 RAID6: second put on an arrived column");
++SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_fold_cols, CTLFLAG_RD,
++	   &hammer2_rz_fold_cols, 0,
++	   "v3 RAID6: data columns folded into their row's P/Q at put");
++SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_fold_ns, CTLFLAG_RD,
++	   &hammer2_rz_fold_ns, 0,
++	   "v3 RAID6: ns spent folding columns into P/Q, total");
++SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_fold_wait, CTLFLAG_RD,
++	   &hammer2_rz_fold_wait, 0,
++	   "v3 RAID6: folds that waited for another fold into the same row");
++SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_acc_miss, CTLFLAG_RD,
++	   &hammer2_rz_acc_miss, 0,
++	   "v3 RAID6: P/Q accumulators allocated (pool empty)");
++SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_refold, CTLFLAG_RD,
++	   &hammer2_rz_refold, 0,
++	   "v3 RAID6: seals that recomputed P/Q after a second put");
++SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_refold_err, CTLFLAG_RD,
++	   &hammer2_rz_refold_err, 0,
++	   "v3 RAID6: columns a refold could not read");
++SYSCTL_INT(_vfs_hammer2, OID_AUTO, rz_acc_pool, CTLFLAG_RW,
++	   &hammer2_rz_acc_pool, 0,
++	   "v3 RAID6: free P/Q accumulators kept per mount (max 128)");
++SYSCTL_INT(_vfs_hammer2, OID_AUTO, rz_refold_test, CTLFLAG_RW,
++	   &hammer2_rz_refold_test, 0,
++	   "v3 RAID6 test hook: recompute every row's P/Q from its columns at the seal");
 +SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_col_released, CTLFLAG_RD,
 +	   &hammer2_rz_col_released, 0,
 +	   "v3 RAID6: reservations released as zero columns after a failed write");
@@ -16176,6 +16929,36 @@ index 98c8467..54216c1 100644
 +	   "v3 RAID6: rows sealed by the put that filled them");
 +SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_seal_flush, CTLFLAG_RD,
 +	   &hammer2_rz_seal_flush, 0, "v3 RAID6: rows sealed by a flush");
++SYSCTL_INT(_vfs_hammer2, OID_AUTO, autoreclaim_pct, CTLFLAG_RW,
++	   &hammer2_autoreclaim_pct, 0,
++	   "v3 RAID6: run bulkfree when the data rows or the metadata zone "
++	   "fall below this % free (0 = off)");
++SYSCTL_INT(_vfs_hammer2, OID_AUTO, autoreclaim_debug, CTLFLAG_RW,
++	   &hammer2_autoreclaim_debug, 0, "v3 RAID6: trace auto reclaim checks");
++SYSCTL_LONG(_vfs_hammer2, OID_AUTO, autoreclaim_runs, CTLFLAG_RD,
++	   &hammer2_autoreclaim_runs, 0,
++	   "v3 RAID6: auto reclaim runs (two bulkfree passes each)");
++SYSCTL_INT(_vfs_hammer2, OID_AUTO, discard, CTLFLAG_RW,
++	   &hammer2_discard, 0,
++	   "v3 RAID6: after bulkfree, delete (TRIM/UNMAP) the freed rows on "
++	   "every member that supports it");
++SYSCTL_INT(_vfs_hammer2, OID_AUTO, discard_rate, CTLFLAG_RW,
++	   &hammer2_discard_rate, 0,
++	   "v3 RAID6: discard at most this many rows per second (0 = no limit)");
++SYSCTL_INT(_vfs_hammer2, OID_AUTO, discard_batch, CTLFLAG_RW,
++	   &hammer2_discard_batch, 0,
++	   "v3 RAID6: most contiguous rows per delete command");
++SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_discard_rows, CTLFLAG_RD,
++	   &hammer2_rz_discard_rows, 0, "v3 RAID6: freed rows discarded");
++SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_discard_cmds, CTLFLAG_RD,
++	   &hammer2_rz_discard_cmds, 0,
++	   "v3 RAID6: member delete commands completed");
++SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_discard_errors, CTLFLAG_RD,
++	   &hammer2_rz_discard_errors, 0,
++	   "v3 RAID6: member delete commands that failed");
++SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_discard_skipped, CTLFLAG_RD,
++	   &hammer2_rz_discard_skipped, 0,
++	   "v3 RAID6: freed rows not discarded (busy, degraded or stopped)");
 +SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_bf_rows_freed, CTLFLAG_RD,
 +	   &hammer2_rz_bf_rows_freed, 0, "v3 RAID6: rows freed by bulkfree");
 +SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_bf_reclaimed, CTLFLAG_RD,
@@ -16301,7 +17084,7 @@ index 98c8467..54216c1 100644
  SYSCTL_LONG(_vfs_hammer2, OID_AUTO, chain_allocs, CTLFLAG_RD,
  	   &hammer2_chain_allocs, 0, "");
  SYSCTL_LONG(_vfs_hammer2, OID_AUTO, limit_saved_chains, CTLFLAG_RW,
-@@ -190,8 +544,28 @@ SYSCTL_LONG(_vfs_hammer2, OID_AUTO, process_xxhash64, CTLFLAG_RD,
+@@ -190,8 +625,28 @@ SYSCTL_LONG(_vfs_hammer2, OID_AUTO, process_xxhash64, CTLFLAG_RD,
  
  static int hammer2_vfs_init(struct vfsconf *conf);
  static int hammer2_vfs_uninit(struct vfsconf *vfsp);
@@ -16330,7 +17113,7 @@ index 98c8467..54216c1 100644
  static int hammer2_remount(hammer2_dev_t *, struct mount *, char *,
  				struct ucred *);
  static int hammer2_recovery(hammer2_dev_t *hmp);
-@@ -298,7 +672,11 @@ hammer2_vfs_init(struct vfsconf *conf)
+@@ -298,7 +753,11 @@ hammer2_vfs_init(struct vfsconf *conf)
  	margs_read.objsize = 65536;
  	margs_read.mtype = M_HAMMER2_DEBUFFER;
  
@@ -16343,7 +17126,7 @@ index 98c8467..54216c1 100644
  	margs_write.mtype = M_HAMMER2_CBUFFER;
  
  	margs_vop.objsize = sizeof(hammer2_xop_t);
-@@ -349,6 +727,22 @@ hammer2_vfs_init(struct vfsconf *conf)
+@@ -349,6 +808,22 @@ hammer2_vfs_init(struct vfsconf *conf)
  
  	hammer2_limit_saved_chains = hammer2_limit_dirty_chains * 5;
  
@@ -16366,7 +17149,7 @@ index 98c8467..54216c1 100644
  	return (error);
  }
  
-@@ -356,12 +750,285 @@ static
+@@ -356,12 +831,285 @@ static
  int
  hammer2_vfs_uninit(struct vfsconf *vfsp __unused)
  {
@@ -16652,7 +17435,7 @@ index 98c8467..54216c1 100644
  /*
   * Core PFS allocator.  Used to allocate or reference the pmp structure
   * for PFS cluster mounts and the spmp structure for media (hmp) structures.
-@@ -718,6 +1385,11 @@ hammer2_pfsfree(hammer2_pfs_t *pmp)
+@@ -718,6 +1466,11 @@ hammer2_pfsfree(hammer2_pfs_t *pmp)
  	if (chains_still_present) {
  		kprintf("hammer2: cannot free pmp %p, still in use\n", pmp);
  	} else {
@@ -16664,7 +17447,7 @@ index 98c8467..54216c1 100644
  		kmalloc_destroy_obj(&pmp->minode);
  		kfree(pmp, M_HAMMER2);
  	}
-@@ -888,6 +1560,55 @@ again:
+@@ -888,6 +1641,55 @@ again:
  	}
  }
  
@@ -16720,7 +17503,7 @@ index 98c8467..54216c1 100644
  /*
   * Mount or remount HAMMER2 fileystem from physical media
   *
-@@ -912,6 +1633,67 @@ static
+@@ -912,6 +1714,67 @@ static
  int
  hammer2_vfs_mount(struct mount *mp, char *path, caddr_t data,
  		  struct ucred *cred)
@@ -16788,7 +17571,7 @@ index 98c8467..54216c1 100644
  {
  	struct hammer2_mount_info info;
  	hammer2_pfs_t *pmp;
-@@ -927,7 +1709,6 @@ hammer2_vfs_mount(struct mount *mp, char *path, caddr_t data,
+@@ -927,7 +1790,6 @@ hammer2_vfs_mount(struct mount *mp, char *path, caddr_t data,
  	hammer2_devvp_list_t devvpl;
  	hammer2_devvp_t *e, *e_tmp;
  	struct file *fp;
@@ -16796,7 +17579,7 @@ index 98c8467..54216c1 100644
  	size_t size;
  	size_t done;
  	char *label;
-@@ -981,12 +1762,12 @@ hammer2_vfs_mount(struct mount *mp, char *path, caddr_t data,
+@@ -981,12 +1843,12 @@ hammer2_vfs_mount(struct mount *mp, char *path, caddr_t data,
  		 * Root mount
  		 */
  		info.cluster_fd = -1;
@@ -16811,7 +17594,7 @@ index 98c8467..54216c1 100644
  		if (error)
  			return (error);
  		kprintf("hammer2_mount: devstr=\"%s\"\n", devstr);
-@@ -1042,6 +1823,8 @@ hammer2_vfs_mount(struct mount *mp, char *path, caddr_t data,
+@@ -1042,6 +1904,8 @@ hammer2_vfs_mount(struct mount *mp, char *path, caddr_t data,
  	 */
  	TAILQ_INIT(&devvpl);
  	error = hammer2_init_devvp(devstr, path == NULL, &devvpl);
@@ -16820,7 +17603,7 @@ index 98c8467..54216c1 100644
  	if (error) {
  		kprintf("hammer2: failed to initialize devvp in %s\n", devstr);
  		hammer2_cleanup_devvp(&devvpl);
-@@ -1063,11 +1846,21 @@ hammer2_vfs_mount(struct mount *mp, char *path, caddr_t data,
+@@ -1063,11 +1927,21 @@ hammer2_vfs_mount(struct mount *mp, char *path, caddr_t data,
  		TAILQ_FOREACH(hmp_tmp, &hammer2_mntlist, mntentry) {
  			TAILQ_FOREACH(e_tmp, &hmp_tmp->devvpl, entry) {
  				int devvp_found = 0;
@@ -16844,7 +17627,7 @@ index 98c8467..54216c1 100644
  					    e_tmp->devvp->v_rdev == e->devvp->v_rdev)
  						devvp_found = 1;
  				}
-@@ -1088,7 +1881,9 @@ next_hmp:
+@@ -1088,7 +1962,9 @@ next_hmp:
  		if (hmp == NULL) {
  			TAILQ_FOREACH(e, &devvpl, entry) {
  				struct vnode *devvp = e->devvp;
@@ -16855,7 +17638,7 @@ index 98c8467..54216c1 100644
  				error = vfs_mountedon(devvp);
  				if (error) {
  					kprintf("hammer2_mount: %s mounted %d\n",
-@@ -1136,8 +1931,10 @@ next_hmp:
+@@ -1136,8 +2012,10 @@ next_hmp:
  		 */
  		KKASSERT(!TAILQ_EMPTY(&devvpl));
  		error = hammer2_open_devvp(&devvpl, ronly);
@@ -16867,7 +17650,7 @@ index 98c8467..54216c1 100644
  			hammer2_cleanup_devvp(&devvpl);
  			lockmgr(&hammer2_mntlk, LK_RELEASE);
  			return error;
-@@ -1151,8 +1948,10 @@ next_hmp:
+@@ -1151,8 +2029,10 @@ next_hmp:
  		error = hammer2_init_volumes(mp, &devvpl, hmp->volumes,
  					     &hmp->voldata, &hmp->volhdrno,
  					     &hmp->devvp);
@@ -16879,7 +17662,7 @@ index 98c8467..54216c1 100644
  			hammer2_cleanup_devvp(&devvpl);
  			lockmgr(&hammer2_mntlk, LK_RELEASE);
  			kfree(hmp, M_HAMMER2);
-@@ -1160,12 +1959,16 @@ next_hmp:
+@@ -1160,12 +2040,16 @@ next_hmp:
  		}
  		if (!hmp->devvp) {
  			kprintf("hammer2: failed to initialize root volume\n");
@@ -16898,7 +17681,7 @@ index 98c8467..54216c1 100644
  		ksnprintf(hmp->devrepname, sizeof(hmp->devrepname), "%s", devstr);
  		hmp->ronly = ronly;
  		hmp->hflags = info.hflags & HMNT2_DEVFLAGS;
-@@ -1175,12 +1978,31 @@ next_hmp:
+@@ -1175,12 +2059,31 @@ next_hmp:
  				   sizeof(struct hammer2_io));
  		kmalloc_create(&hmp->mmsg, "HAMMER2-msg");
  		TAILQ_INSERT_TAIL(&hammer2_mntlist, hmp, mntentry);
@@ -16930,7 +17713,7 @@ index 98c8467..54216c1 100644
  
  		/*
  		 * vchain setup. vchain.data is embedded.
-@@ -1224,7 +2046,147 @@ next_hmp:
+@@ -1224,7 +2127,147 @@ next_hmp:
  		 * Must use hmp instead of volume header for these two
  		 * in order to handle volume versions transparently.
  		 */
@@ -17079,7 +17862,7 @@ index 98c8467..54216c1 100644
  			hmp->nvolumes = hmp->voldata.nvolumes;
  			hmp->total_size = hmp->voldata.total_size;
  		} else {
-@@ -1234,15 +2196,32 @@ next_hmp:
+@@ -1234,15 +2277,32 @@ next_hmp:
  		KKASSERT(hmp->nvolumes > 0);
  
  		/*
@@ -17119,7 +17902,7 @@ index 98c8467..54216c1 100644
  
  		/*
  		 * Really important to get these right or the flush and
-@@ -1275,6 +2254,11 @@ next_hmp:
+@@ -1275,6 +2335,11 @@ next_hmp:
  				      HAMMER2_SROOT_KEY, HAMMER2_SROOT_KEY,
  				      &error, 0);
  		hammer2_chain_lookup_done(parent);
@@ -17131,7 +17914,7 @@ index 98c8467..54216c1 100644
  		if (schain == NULL) {
  			kprintf("hammer2_mount: invalid super-root\n");
  			hammer2_unmount_helper(mp, NULL, hmp);
-@@ -1282,7 +2266,7 @@ next_hmp:
+@@ -1282,7 +2347,7 @@ next_hmp:
  			hammer2_vfs_unmount(mp, MNT_FORCE);
  			return EINVAL;
  		}
@@ -17140,7 +17923,7 @@ index 98c8467..54216c1 100644
  			kprintf("hammer2_mount: error %s reading super-root\n",
  				hammer2_error_str(schain->error));
  			hammer2_chain_unlock(schain);
-@@ -1403,6 +2387,13 @@ next_hmp:
+@@ -1403,6 +2468,13 @@ next_hmp:
  	}
  	hammer2_inode_unlock(spmp->iroot);
  
@@ -17154,7 +17937,7 @@ index 98c8467..54216c1 100644
  	/*
  	 * PFS could not be found?
  	 */
-@@ -1425,7 +2416,7 @@ next_hmp:
+@@ -1425,7 +2497,7 @@ next_hmp:
  	 * Acquire the pmp structure (it should have already been allocated
  	 * via hammer2_update_pmps()).
  	 */
@@ -17163,7 +17946,7 @@ index 98c8467..54216c1 100644
  		kprintf("hammer2_mount: PFS label I/O error\n");
  	} else {
  		ripdata = &chain->data->ipdata;
-@@ -1462,6 +2453,18 @@ next_hmp:
+@@ -1462,6 +2534,18 @@ next_hmp:
  	pmp->ronly = ronly;
  	pmp->hflags = info.hflags;
  	mp->mnt_flag |= MNT_LOCAL;
@@ -17182,7 +17965,7 @@ index 98c8467..54216c1 100644
  	mp->mnt_kern_flag |= MNTK_ALL_MPSAFE;   /* all entry pts are SMP */
  	mp->mnt_kern_flag |= MNTK_THR_SYNC;     /* new vsyncscan semantics */
  
-@@ -1493,7 +2496,10 @@ next_hmp:
+@@ -1493,7 +2577,10 @@ next_hmp:
  	vfs_add_vnodeops(mp, &hammer2_spec_vops, &mp->mnt_vn_spec_ops);
  	vfs_add_vnodeops(mp, &hammer2_fifo_vops, &mp->mnt_vn_fifo_ops);
  
@@ -17194,7 +17977,7 @@ index 98c8467..54216c1 100644
  		copyinstr(info.volume, mp->mnt_stat.f_mntfromname,
  			  MNAMELEN - 1, &size);
  		bzero(mp->mnt_stat.f_mntfromname + size, MNAMELEN - size);
-@@ -1580,6 +2586,7 @@ hammer2_remount(hammer2_dev_t *hmp, struct mount *mp, char *path __unused,
+@@ -1580,6 +2667,7 @@ hammer2_remount(hammer2_dev_t *hmp, struct mount *mp, char *path __unused,
  	hammer2_volume_t *vol;
  	struct vnode *devvp;
  	int i, ronly_save, error, result = 0;
@@ -17202,7 +17985,7 @@ index 98c8467..54216c1 100644
  
  	pmp = MPTOPMP(mp);
  	ronly_save = pmp->ronly;
-@@ -1593,13 +2600,25 @@ hammer2_remount(hammer2_dev_t *hmp, struct mount *mp, char *path __unused,
+@@ -1593,13 +2681,25 @@ hammer2_remount(hammer2_dev_t *hmp, struct mount *mp, char *path __unused,
  
  	for (i = 0; i < hmp->nvolumes; ++i) {
  		vol = &hmp->volumes[i];
@@ -17229,7 +18012,7 @@ index 98c8467..54216c1 100644
  			error = hammer2_recovery(hmp);
  			if (error == 0)
  				error |= hammer2_fixup_pfses(hmp);
-@@ -1624,6 +2643,30 @@ hammer2_remount(hammer2_dev_t *hmp, struct mount *mp, char *path __unused,
+@@ -1624,6 +2724,30 @@ hammer2_remount(hammer2_dev_t *hmp, struct mount *mp, char *path __unused,
  	return result;
  }
  
@@ -17260,7 +18043,7 @@ index 98c8467..54216c1 100644
  static
  int
  hammer2_vfs_unmount(struct mount *mp, int mntflags)
-@@ -1637,6 +2680,16 @@ hammer2_vfs_unmount(struct mount *mp, int mntflags)
+@@ -1637,6 +2761,16 @@ hammer2_vfs_unmount(struct mount *mp, int mntflags)
  	if (pmp == NULL)
  		return(0);
  
@@ -17277,7 +18060,7 @@ index 98c8467..54216c1 100644
  	lockmgr(&hammer2_mntlk, LK_EXCLUSIVE);
  
  	/*
-@@ -1650,9 +2703,23 @@ hammer2_vfs_unmount(struct mount *mp, int mntflags)
+@@ -1650,9 +2784,23 @@ hammer2_vfs_unmount(struct mount *mp, int mntflags)
  	else
  		flags = 0;
  	if (pmp->iroot) {
@@ -17301,7 +18084,7 @@ index 98c8467..54216c1 100644
  		hammer2_vfs_sync(mp, MNT_WAIT);
  		hammer2_vfs_sync(mp, MNT_WAIT);
  		hammer2_vfs_sync(mp, MNT_WAIT);
-@@ -1777,6 +2844,20 @@ again:
+@@ -1777,6 +2925,20 @@ again:
  	hammer2_iocom_uninit(hmp);
  
  	hammer2_bulkfree_uninit(hmp);
@@ -17322,7 +18105,7 @@ index 98c8467..54216c1 100644
  	hammer2_pfsfree_scan(hmp, 0);
  
  	/*
-@@ -1828,11 +2909,15 @@ again:
+@@ -1828,11 +2990,15 @@ again:
  
  	KKASSERT(hmp->spmp == NULL);
  
@@ -17339,7 +18122,7 @@ index 98c8467..54216c1 100644
  		hammer2_cleanup_devvp(&hmp->devvpl);
  	}
  	KKASSERT(TAILQ_EMPTY(&hmp->devvpl));
-@@ -1896,6 +2981,13 @@ again:
+@@ -1896,6 +3062,13 @@ again:
  	kmalloc_destroy_obj(&hmp->mchain);
  	kmalloc_destroy_obj(&hmp->mio);
  	kmalloc_destroy(&hmp->mmsg);
@@ -17353,7 +18136,7 @@ index 98c8467..54216c1 100644
  	kfree(hmp, M_HAMMER2);
  }
  
-@@ -2040,6 +3132,9 @@ hammer2_vfs_statfs(struct mount *mp, struct statfs *sbp, struct ucred *cred)
+@@ -2040,6 +3213,9 @@ hammer2_vfs_statfs(struct mount *mp, struct statfs *sbp, struct ucred *cred)
  	hammer2_dev_t *hmp;
  	hammer2_blockref_t bref;
  	struct statfs tmp;
@@ -17363,7 +18146,7 @@ index 98c8467..54216c1 100644
  	int i;
  
  	/*
-@@ -2060,17 +3155,23 @@ hammer2_vfs_statfs(struct mount *mp, struct statfs *sbp, struct ucred *cred)
+@@ -2060,17 +3236,23 @@ hammer2_vfs_statfs(struct mount *mp, struct statfs *sbp, struct ucred *cred)
  
  		tmp.f_files = bref.embed.stats.inode_count;
  		tmp.f_ffree = 0;
@@ -17392,7 +18175,7 @@ index 98c8467..54216c1 100644
  			tmp.f_blocks -= adj;
  			tmp.f_bfree -= adj;
  			tmp.f_bavail -= adj;
-@@ -2095,6 +3196,9 @@ hammer2_vfs_statvfs(struct mount *mp, struct statvfs *sbp, struct ucred *cred)
+@@ -2095,6 +3277,9 @@ hammer2_vfs_statvfs(struct mount *mp, struct statvfs *sbp, struct ucred *cred)
  	hammer2_dev_t *hmp;
  	hammer2_blockref_t bref;
  	struct statvfs tmp;
@@ -17402,7 +18185,7 @@ index 98c8467..54216c1 100644
  	int i;
  
  	/*
-@@ -2114,17 +3218,23 @@ hammer2_vfs_statvfs(struct mount *mp, struct statvfs *sbp, struct ucred *cred)
+@@ -2114,17 +3299,23 @@ hammer2_vfs_statvfs(struct mount *mp, struct statvfs *sbp, struct ucred *cred)
  
  		tmp.f_files = bref.embed.stats.inode_count;
  		tmp.f_ffree = 0;
@@ -17431,7 +18214,7 @@ index 98c8467..54216c1 100644
  			tmp.f_blocks -= adj;
  			tmp.f_bfree -= adj;
  			tmp.f_bavail -= adj;
-@@ -2964,6 +4074,7 @@ hammer2_pfs_memory_wait(hammer2_pfs_t *pmp)
+@@ -2964,6 +4155,7 @@ hammer2_pfs_memory_wait(hammer2_pfs_t *pmp)
  		if (waiting > hammer2_limit_dirty_chains / 2 ||
  		    pmp->sideq_count > hammer2_limit_dirty_inodes / 2)
  		{
@@ -17439,7 +18222,7 @@ index 98c8467..54216c1 100644
  			trigger_syncer(pmp->mp);
  		}
  
-@@ -2979,6 +4090,7 @@ hammer2_pfs_memory_wait(hammer2_pfs_t *pmp)
+@@ -2979,6 +4171,7 @@ hammer2_pfs_memory_wait(hammer2_pfs_t *pmp)
  		}
  
  		if (started == 0) {
@@ -17447,7 +18230,16 @@ index 98c8467..54216c1 100644
  			trigger_syncer_start(pmp->mp);
  			started = 1;
  		}
-@@ -3099,6 +4211,29 @@ hammer2_vfs_enospace(hammer2_inode_t *ip, off_t bytes, struct ucred *cred)
+@@ -3072,6 +4265,8 @@ hammer2_voldata_modify(hammer2_dev_t *hmp)
+ 	}
+ }
+ 
++extern long dirtybufspace;	/* kern/vfs_bio.c, not in sys/buf.h */
++
+ /*
+  * Returns 0 if the filesystem has tons of free space
+  * Returns 1 if the filesystem has less than 10% remaining
+@@ -3099,6 +4294,54 @@ hammer2_vfs_enospace(hammer2_inode_t *ip, off_t bytes, struct ucred *cred)
  			    pmp->pfs_types[i] != HAMMER2_PFSTYPE_SOFT_MASTER)
  				continue;
  
@@ -17466,6 +18258,31 @@ index 98c8467..54216c1 100644
 +
 +				hammer2_raid6_space_split(hmp, &dt, &df,
 +							  &mt, &mf);
++				if (df < dt / 100 * hammer2_autoreclaim_pct ||
++				    mf < mt / 100 * hammer2_autoreclaim_pct)
++					hammer2_bulkfree_kick(hmp);
++				/*
++				 * Rows are allocated at flush time, so data
++				 * already accepted but still in dirty buffers
++				 * is not in df yet.  That can be more than
++				 * the reserve (hidirtybufspace is ~200 MB on
++				 * a 4 GB Pi, root's 2.5% of a 4 GB array is
++				 * ~100 MB): a write passed the check, its
++				 * flush found no row and the data was lost.
++				 * dirtybufspace is global, so this counts
++				 * other mounts' dirty data too; on a nearly
++				 * full volume that is the safe side.
++				 */
++				{
++					long dirty = dirtybufspace;
++
++					if (dirty < 0)
++						dirty = 0;
++					if (df > (hammer2_off_t)dirty)
++						df -= dirty;
++					else
++						df = 0;
++				}
 +				if (mf < mt / 20)
 +					df = 0;
 +				if (free_nominal > df)
