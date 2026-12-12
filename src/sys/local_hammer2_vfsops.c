@@ -122,6 +122,14 @@ long hammer2_p10_mf_defers;
 long hammer2_p10_dc_trigger;
 long hammer2_p10_dc_stall;
 long hammer2_rz_put_anomaly;
+long hammer2_rz_fold_cols;
+long hammer2_rz_fold_ns;
+long hammer2_rz_fold_wait;
+long hammer2_rz_acc_miss;
+long hammer2_rz_refold;
+long hammer2_rz_refold_err;
+int hammer2_rz_acc_pool = 32;
+int hammer2_rz_refold_test;
 long hammer2_rz_col_released;
 long hammer2_rz_gen_wait_fail;
 long hammer2_rz_seal_full;
@@ -374,6 +382,30 @@ SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_cols_alloc, CTLFLAG_RD,
 SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_put_anomaly, CTLFLAG_RD,
 	   &hammer2_rz_put_anomaly, 0,
 	   "v3 RAID6: second put on an arrived column");
+SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_fold_cols, CTLFLAG_RD,
+	   &hammer2_rz_fold_cols, 0,
+	   "v3 RAID6: data columns folded into their row's P/Q at put");
+SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_fold_ns, CTLFLAG_RD,
+	   &hammer2_rz_fold_ns, 0,
+	   "v3 RAID6: ns spent folding columns into P/Q, total");
+SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_fold_wait, CTLFLAG_RD,
+	   &hammer2_rz_fold_wait, 0,
+	   "v3 RAID6: folds that waited for another fold into the same row");
+SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_acc_miss, CTLFLAG_RD,
+	   &hammer2_rz_acc_miss, 0,
+	   "v3 RAID6: P/Q accumulators allocated (pool empty)");
+SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_refold, CTLFLAG_RD,
+	   &hammer2_rz_refold, 0,
+	   "v3 RAID6: seals that recomputed P/Q after a second put");
+SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_refold_err, CTLFLAG_RD,
+	   &hammer2_rz_refold_err, 0,
+	   "v3 RAID6: columns a refold could not read");
+SYSCTL_INT(_vfs_hammer2, OID_AUTO, rz_acc_pool, CTLFLAG_RW,
+	   &hammer2_rz_acc_pool, 0,
+	   "v3 RAID6: free P/Q accumulators kept per mount (max 128)");
+SYSCTL_INT(_vfs_hammer2, OID_AUTO, rz_refold_test, CTLFLAG_RW,
+	   &hammer2_rz_refold_test, 0,
+	   "v3 RAID6 test hook: recompute every row's P/Q from its columns at the seal");
 SYSCTL_LONG(_vfs_hammer2, OID_AUTO, rz_col_released, CTLFLAG_RD,
 	   &hammer2_rz_col_released, 0,
 	   "v3 RAID6: reservations released as zero columns after a failed write");

@@ -2035,7 +2035,7 @@ hammer2_raid6_sm_write(hammer2_dev_t *hmp, uint64_t *genp)
  * TXG that hasn't sealed P/Q yet.  The allocator packs additional
  * chains into existing open rows so up to ndata chains share one
  * row's parity columns.  Rows seal when full (n_alloc == ndata and
- * every alloc'd col has col_data) or at TXG flush boundary.
+ * every alloc'd col is done) or at TXG flush boundary.
  *
  * Stored as a TAILQ.  Entries are kmalloc'd at register time and
  * kfree'd at seal time — no fixed cap, never force-seal an
@@ -2069,6 +2069,49 @@ hammer2_raid6_open_row_find(hammer2_dev_t *hmp, uint64_t row_id)
 
 	key.row_id = row_id;
 	return RB_FIND(hammer2_orow_tree, &hmp->open_rows_tree, &key);
+}
+
+/*
+ * P/Q accumulators (S3): one stripe unit each, two per open row that has
+ * a column folded.  Freed ones are kept on hmp->accpool, up to
+ * vfs.hammer2.rz_acc_pool, so the steady state does no 64 KB kmalloc
+ * (a large kfree costs TLB-shootdown IPIs).  The pool is under
+ * stripe_bitmap_spin; kmalloc/kfree run without it.
+ */
+static void *
+hammer2_raid6_acc_get(hammer2_dev_t *hmp)
+{
+	void *p = NULL;
+
+	hammer2_spin_ex(&hmp->stripe_bitmap_spin);
+	if (hmp->accpool_n > 0)
+		p = hmp->accpool[--hmp->accpool_n];
+	hammer2_spin_unex(&hmp->stripe_bitmap_spin);
+	if (p == NULL) {
+		atomic_add_long(&hammer2_rz_acc_miss, 1);
+		p = kmalloc(hmp->raid_config.stripe_unit, M_HAMMER2,
+			    M_WAITOK);
+	}
+	return p;
+}
+
+static void
+hammer2_raid6_acc_put(hammer2_dev_t *hmp, void *p)
+{
+	int max = hammer2_rz_acc_pool;
+
+	if (p == NULL)
+		return;
+	if (max > HAMMER2_ACCPOOL_MAX)
+		max = HAMMER2_ACCPOOL_MAX;
+	hammer2_spin_ex(&hmp->stripe_bitmap_spin);
+	if (hmp->accpool_n < max) {
+		hmp->accpool[hmp->accpool_n++] = p;
+		p = NULL;
+	}
+	hammer2_spin_unex(&hmp->stripe_bitmap_spin);
+	if (p)
+		kfree(p, M_HAMMER2);
 }
 
 void
@@ -2123,10 +2166,14 @@ hammer2_raid6_open_rows_free(hammer2_dev_t *hmp)
 		RB_REMOVE(hammer2_orow_tree, &hmp->open_rows_tree, r);
 		if (hmp->stripe_open)
 			clrbit(hmp->stripe_open, r->row_id);
+		if (r->p_acc)
+			kfree(r->p_acc, M_HAMMER2);
+		if (r->q_acc)
+			kfree(r->q_acc, M_HAMMER2);
 		for (d = 0; d < HAMMER2_MAX_VOLUMES; d++) {
-			if (r->col_data[d]) {
-				kfree(r->col_data[d], M_HAMMER2);
-				r->col_data[d] = NULL;
+			if (r->drop_data[d]) {
+				kfree(r->drop_data[d], M_HAMMER2);
+				r->drop_data[d] = NULL;
 			}
 			if (r->sub[d]) {
 				/* tickets outstanding: a leak, drop the pin */
@@ -2137,26 +2184,32 @@ hammer2_raid6_open_rows_free(hammer2_dev_t *hmp)
 		kfree(r, M_HAMMER2);
 	}
 	TAILQ_INIT(&hmp->open_rows_pack);
+	while (hmp->accpool_n > 0)
+		kfree(hmp->accpool[--hmp->accpool_n], M_HAMMER2);
 	hmp->sc_open = NULL;
 	hmp->open_rows_count = 0;
 	hmp->open_rows_inited = 0;
 }
 
 /*
- * Write a row: zero the data columns no chain reserved, write the
- * columns putblk dropped, then P/Q over cols[].  Called without
- * stripe_bitmap_spin; sleeps.
+ * Write a row: zero the data columns no chain reserved (and the ones
+ * released, zero_mask), write the columns putblk dropped, then the
+ * folded P/Q.  Called without stripe_bitmap_spin; sleeps.
  *
  * Returns 1 if the row's parity writes were handed to the parity reaper
  * (async_seal), which then owns the row's rz_sealing reference; else 0,
  * and everything is on the media.
  */
 static int
-hammer2_raid6_row_io(hammer2_dev_t *hmp, hammer2_off_t phys_off,
-		     uint64_t row_id, uint32_t alloc_mask, uint32_t dropped,
-		     int p_disk, int q_disk, hammer2_row_col_t *cols,
-		     int ncols, size_t bytes)
+hammer2_raid6_row_io(hammer2_dev_t *hmp, struct hammer2_open_row *r)
 {
+	hammer2_off_t phys_off = r->phys_off;
+	uint64_t row_id = r->row_id;
+	uint32_t alloc_mask = r->alloc_mask & ~r->zero_mask;
+	int p_disk = r->p_disk;
+	int q_disk = r->q_disk;
+	size_t bytes = r->bytes;
+	int ncols = r->n_alloc;
 	void *zbuf = NULL;
 	struct buf *zbps[HAMMER2_MAX_VOLUMES];
 	int ndisks = hmp->raid_config.ndisks;
@@ -2268,11 +2321,10 @@ hammer2_raid6_row_io(hammer2_dev_t *hmp, hammer2_off_t phys_off,
 		 * here if that disk now takes writes: it is being rebuilt,
 		 * or it came back online since the putblk.
 		 */
-		for (i = 0; i < ncols; i++) {
+		for (d = 0; d < ndisks; d++) {
 			int werr;
 
-			d = cols[i].disk_idx;
-			if ((dropped & (1U << d)) == 0)
+			if (r->drop_data[d] == NULL)
 				continue;
 			if (!hammer2_raid6_disk_writable(hmp, d))
 				continue;
@@ -2282,18 +2334,18 @@ hammer2_raid6_row_io(hammer2_dev_t *hmp, hammer2_off_t phys_off,
 			HAMMER2_RSTAT_WR(hmp, d, HAMMER2_RSC_DATA, bytes);
 			werr = hammer2_io_raid6_write_nowait(
 			    hmp->volumes[d].dev->devvp, phys_off,
-			    cols[i].data, (int)bytes);
+			    r->drop_data[d], (int)bytes);
 			if (werr)
 				hammer2_raid6_write_failed(hmp, d, werr);
 		}
 
 		/*
-		 * write_row auto-fails a member whose P/Q write fails; an
+		 * write_pq auto-fails a member whose P/Q write fails; an
 		 * error back means redundancy is exhausted, which
 		 * auto_fail_disk has already reported.
 		 */
-		(void)hammer2_io_raid6_write_row(hmp, phys_off, cols,
-						 ncols, bytes, pe);
+		(void)hammer2_io_raid6_write_pq(hmp, phys_off, r->p_acc,
+						r->q_acc, bytes, pe);
 
 		for (i = 0; i < nz; i++) {
 			int werr = hammer2_bwrite_wait(zbps[i]);
@@ -2318,8 +2370,8 @@ hammer2_raid6_row_io(hammer2_dev_t *hmp, hammer2_off_t phys_off,
 
 /*
  * Take a row off every list and index.  Caller holds stripe_bitmap_spin.
- * The row's entry is free for the caller to reuse; its columns stay in
- * col_data[] for hammer2_raid6_row_write_free().
+ * The row's entry is free for the caller to reuse; its P/Q and dropped
+ * columns stay in it for hammer2_raid6_row_write_free().
  */
 static void
 hammer2_raid6_open_row_unlink_locked(hammer2_dev_t *hmp,
@@ -2338,36 +2390,81 @@ hammer2_raid6_open_row_unlink_locked(hammer2_dev_t *hmp,
 }
 
 /*
- * Write an unlinked row's columns and P/Q, free the columns and the
+ * A column was put twice (rz_put_anomaly), so p_acc/q_acc hold a stale
+ * copy of it: recompute them from the columns as they will be on the
+ * media, i.e. the buffer cache (each column's latest put was bdwrite'n
+ * there) or drop_data for a column putblk did not write.  Best effort:
+ * a column that cannot be read is left out and counted.  The row is
+ * unlinked, so nothing folds into it any more.
+ */
+static void
+hammer2_raid6_row_refold(hammer2_dev_t *hmp, struct hammer2_open_row *r)
+{
+	size_t bytes = r->bytes;
+	struct buf *bp;
+	const void *src;
+	uint8_t coef;
+	int first = 1;
+	int d, error;
+
+	atomic_add_long(&hammer2_rz_refold, 1);
+	if (r->p_acc == NULL)
+		r->p_acc = hammer2_raid6_acc_get(hmp);
+	if (r->q_acc == NULL)
+		r->q_acc = hammer2_raid6_acc_get(hmp);
+	bzero(r->p_acc, bytes);
+	bzero(r->q_acc, bytes);
+	for (d = 0; d < hmp->raid_config.ndisks; d++) {
+		if ((r->done_mask & ~r->zero_mask & (1U << d)) == 0)
+			continue;
+		bp = NULL;
+		src = r->drop_data[d];
+		if (src == NULL) {
+			if (hmp->volumes[d].dev == NULL ||
+			    hmp->volumes[d].dev->devvp == NULL) {
+				atomic_add_long(&hammer2_rz_refold_err, 1);
+				continue;
+			}
+			error = bread(hmp->volumes[d].dev->devvp,
+				      r->phys_off, (int)bytes, &bp);
+			if (error) {
+				brelse(bp);
+				atomic_add_long(&hammer2_rz_refold_err, 1);
+				continue;
+			}
+			src = bp->b_data;
+		}
+		coef = hammer2_gf_exp[hammer2_raid6_lcol(d, r->p_disk,
+		    r->q_disk, r->ndata) % 255];
+		hammer2_raid6_mul(r->p_acc, src, bytes, 1, !first);
+		hammer2_raid6_mul(r->q_acc, src, bytes, coef, !first);
+		first = 0;
+		if (bp)
+			bqrelse(bp);
+	}
+	r->nfolded = first ? 0 : 1;
+	r->refold = 0;
+}
+
+/*
+ * Write an unlinked row's columns and P/Q, free its buffers and the
  * row.  Called without the spin; sleeps.
  */
 static void
 hammer2_raid6_row_write_free(hammer2_dev_t *hmp, struct hammer2_open_row *r)
 {
-	hammer2_row_col_t cols[HAMMER2_MAX_VOLUMES];
-	void *to_free[HAMMER2_MAX_VOLUMES];
-	int ncols = 0;
 	int handed;
-	int d, i;
+	int d;
 
+	if (r->refold || hammer2_rz_refold_test)
+		hammer2_raid6_row_refold(hmp, r);
+	handed = hammer2_raid6_row_io(hmp, r);
+	hammer2_raid6_acc_put(hmp, r->p_acc);
+	hammer2_raid6_acc_put(hmp, r->q_acc);
 	for (d = 0; d < hmp->raid_config.ndisks; d++) {
-		if ((r->alloc_mask & (1U << d)) == 0)
-			continue;
-		if (r->col_data[d] == NULL)
-			continue;
-		cols[ncols].disk_idx = d;
-		cols[ncols].data = r->col_data[d];
-		cols[ncols].bytes = r->bytes;
-		to_free[ncols] = r->col_data[d];
-		r->col_data[d] = NULL;
-		ncols++;
+		if (r->drop_data[d])
+			kfree(r->drop_data[d], M_HAMMER2);
 	}
-	handed = hammer2_raid6_row_io(hmp, r->phys_off, r->row_id,
-				      r->alloc_mask, r->dropped_mask,
-				      r->p_disk, r->q_disk, cols, ncols,
-				      r->bytes);
-	for (i = 0; i < ncols; i++)
-		kfree(to_free[i], M_HAMMER2);
 	kfree(r, M_HAMMER2);
 	if (!handed)
 		atomic_add_int(&hmp->rz_sealing, -1);
@@ -2389,20 +2486,12 @@ hammer2_raid6_seal_row_locked_to_unlocked(hammer2_dev_t *hmp,
 }
 
 /*
- * Every reserved column of the row has its data.  alloc_mask is 32
- * bits: loop over the array's disks, not HAMMER2_MAX_VOLUMES, or the
- * shift wraps and a col_data[] past the array counts as missing.
+ * Every reserved column of the row is folded and its buffer disposed.
  */
 static int
 hammer2_raid6_row_complete(hammer2_dev_t *hmp, struct hammer2_open_row *r)
 {
-	int d;
-
-	for (d = 0; d < hmp->raid_config.ndisks; d++) {
-		if ((r->alloc_mask & (1U << d)) && r->col_data[d] == NULL)
-			return 0;
-	}
-	return 1;
+	return (r->alloc_mask & ~r->done_mask) == 0;
 }
 
 /*
@@ -2494,7 +2583,7 @@ hammer2_raid6_open_row_register_locked(hammer2_dev_t *hmp,
 	 * TAILQ-backed tracker — never force-seal.  Each new row
 	 * has its own entry; entries are freed at seal time.
 	 * Memory is bounded by (in-flight rows) × (per-entry metadata
-	 * + per-col_data buffer); typical TXG flushes drain everything
+	 * + P/Q accumulators); typical TXG flushes drain everything
 	 * via hammer2_raid6_seal_all_open_rows.
 	 */
 	r->phys_off   = phys_off;
@@ -2544,37 +2633,27 @@ hammer2_raid6_col_arrived(hammer2_dev_t *hmp, const hammer2_blockref_t *bref)
 	if (isset(hmp->stripe_open, slot)) {
 		r = hammer2_raid6_open_row_find(hmp, slot);
 		if (r)
-			arrived = (r->col_data[bref->copyid] != NULL);
+			arrived = (r->put_mask >> bref->copyid) & 1;
 	}
 	hammer2_spin_unex(&hmp->stripe_bitmap_spin);
 	return arrived;
 }
 
 /*
- * Putblk → open_row sink.  Takes ownership of `data` (kfree'd when
- * row seals).  If every reserved col then has its data and the row is
- * full, seal it; a complete row of an older generation wakes the flush.
+ * The open row holding the column at phys_off; panics if there is none.
+ * Every chain that makes it through stripe_alloc has a row registered
+ * before its bp's putblk can fold, and a row leaves the list only once
+ * all its reserved columns are done.  A miss means a chain bypassed the
+ * allocator's register path, or put again after its row sealed, and we
+ * would otherwise silently drop its bytes from P/Q.  Caller holds
+ * stripe_bitmap_spin; it is released before the panic.
  */
-void
-hammer2_raid6_open_row_add_data(hammer2_dev_t *hmp, hammer2_off_t phys_off,
-				int disk_idx, void *data, size_t bytes,
-				int dropped)
+static struct hammer2_open_row *
+hammer2_raid6_open_row_get_locked(hammer2_dev_t *hmp, hammer2_off_t phys_off,
+				  int disk_idx, size_t bytes)
 {
 	struct hammer2_open_row *r;
-	void *to_free = NULL;
-	int wake = 0;
 
-	/*
-	 * Every chain that makes it through stripe_alloc has a row
-	 * registered before its bp's putblk can fire add_data, and a
-	 * row leaves the list only once all its reserved cols have
-	 * arrived.  A miss means a chain bypassed the allocator's
-	 * register path, or putblk'd again after its row sealed, and
-	 * we'd otherwise silently drop its bytes from P/Q.
-	 */
-	KKASSERT(hmp->open_rows_inited);
-
-	hammer2_spin_ex(&hmp->stripe_bitmap_spin);
 	r = hammer2_raid6_open_row_find(hmp, hammer2_raid6_slot(phys_off,
 					     hmp->raid_config.stripe_unit));
 	if (r == NULL) {
@@ -2583,44 +2662,144 @@ hammer2_raid6_open_row_add_data(hammer2_dev_t *hmp, hammer2_off_t phys_off,
 		      "disk %d", (uintmax_t)phys_off, disk_idx);
 	}
 	KKASSERT(r->phys_off == phys_off && r->bytes == bytes);
+	KKASSERT(disk_idx >= 0 && disk_idx < hmp->raid_config.ndisks);
 	KKASSERT(r->alloc_mask & (1U << disk_idx));
+	return r;
+}
 
-	/*
-	 * A column is put once.  chain_modify gives a chain whose column
-	 * has arrived a fresh slot (hammer2_raid6_col_arrived), so a second
-	 * put here means a dio dirtied again without a modify; the latest
-	 * copy wins, which is only right while the row stays open, and it
-	 * is counted (vfs.hammer2.rz_put_anomaly).  kfree the old copy
-	 * after the spinlock is released: it can sleep on the kernel map.
-	 */
-	to_free = r->col_data[disk_idx];
-	if (to_free)
+/*
+ * Putblk, first half (S3): fold the column at src (the dirty buffer,
+ * before putblk disposes of it) into the row's P/Q.  No copy is kept
+ * unless the column is dropped (its disk failed, putblk will not write
+ * it): row_io writes that copy if the disk takes writes again.
+ *
+ * Folds into one row are serialized by r->folding; the fold itself runs
+ * without the spinlock.  The row cannot seal meanwhile: the column is
+ * not done until hammer2_raid6_open_row_put_done(), which the caller
+ * must call after disposing of the buffer.
+ *
+ * A column is put once.  chain_modify gives a chain whose column has
+ * arrived a fresh slot (hammer2_raid6_col_arrived), so a second put
+ * means a dio dirtied again without a modify.  Its old bytes are
+ * already in P/Q and cannot be taken out, so the row is marked for a
+ * refold at the seal, which is only right while the row stays open; it
+ * is counted (vfs.hammer2.rz_put_anomaly).
+ */
+void
+hammer2_raid6_open_row_fold(hammer2_dev_t *hmp, hammer2_off_t phys_off,
+			    int disk_idx, const void *src, size_t bytes,
+			    int dropped)
+{
+	struct hammer2_open_row *r;
+	struct timespec ts0, ts1;
+	uint32_t bit = 1U << disk_idx;
+	void *copy = NULL;
+	void *old;
+	uint8_t coef;
+	int first;
+
+	KKASSERT(hmp->open_rows_inited);
+	if (dropped) {
+		copy = kmalloc(bytes, M_HAMMER2, M_WAITOK);
+		bcopy(src, copy, bytes);
+	}
+
+	hammer2_spin_ex(&hmp->stripe_bitmap_spin);
+	r = hammer2_raid6_open_row_get_locked(hmp, phys_off, disk_idx, bytes);
+	old = r->drop_data[disk_idx];
+	r->drop_data[disk_idx] = copy;
+	if (r->put_mask & bit) {
 		hammer2_rz_put_anomaly++;
-	r->col_data[disk_idx] = data;
-	if (dropped)
-		r->dropped_mask |= 1U << disk_idx;
-	else
-		r->dropped_mask &= ~(1U << disk_idx);
-
-	/*
-	 * A full row seals here.  A row of an older generation is sealed
-	 * by the flush, which is told when its last column has arrived.
-	 */
-	if (hammer2_raid6_row_complete(hmp, r)) {
-		if (r->gen != hmp->rz_gen && hmp->rz_gen_waiting)
-			wake = 1;
-		if (r->n_alloc >= r->ndata) {
-			hammer2_rz_seal_full++;
-			atomic_add_64(&hmp->rs_seal_full, 1);
-			hammer2_raid6_seal_row_locked_to_unlocked(hmp, r);
+		r->refold = 1;
+		r->zero_mask &= ~bit;	/* a released column put after all */
+		r->done_mask &= ~bit;	/* until this put's put_done */
+		hammer2_spin_unex(&hmp->stripe_bitmap_spin);
+		if (old)
+			kfree(old, M_HAMMER2);
+		return;
+	}
+	r->put_mask |= bit;
+	if (r->folding) {
+		hammer2_rz_fold_wait++;
+		while (r->folding) {
+			r->fold_waiters++;
+			ssleep(&r->folding, &hmp->stripe_bitmap_spin, 0,
+			       "h2fold", 0);
+			r->fold_waiters--;
 		}
 	}
+	r->folding = 1;
+	first = (r->nfolded == 0);
 	hammer2_spin_unex(&hmp->stripe_bitmap_spin);
+	KKASSERT(old == NULL);
 
+	/* only the folder touches p_acc/q_acc, and the row stays open */
+	if (r->p_acc == NULL)
+		r->p_acc = hammer2_raid6_acc_get(hmp);
+	if (r->q_acc == NULL)
+		r->q_acc = hammer2_raid6_acc_get(hmp);
+	nanouptime(&ts0);
+	coef = hammer2_gf_exp[hammer2_raid6_lcol(disk_idx, r->p_disk,
+						 r->q_disk, r->ndata) % 255];
+	hammer2_raid6_mul(r->p_acc, src, bytes, 1, !first);
+	hammer2_raid6_mul(r->q_acc, src, bytes, coef, !first);
+	nanouptime(&ts1);
+	atomic_add_long(&hammer2_rz_fold_ns,
+	    (long)((ts1.tv_sec - ts0.tv_sec) * 1000000000L +
+		   (ts1.tv_nsec - ts0.tv_nsec)));
+	atomic_add_long(&hammer2_rz_fold_cols, 1);
+
+	hammer2_spin_ex(&hmp->stripe_bitmap_spin);
+	r->nfolded++;
+	r->folding = 0;
+	if (r->fold_waiters)
+		wakeup_one(&r->folding);
+	hammer2_spin_unex(&hmp->stripe_bitmap_spin);
+}
+
+/*
+ * A column of r is done.  If every reserved column is then done and the
+ * row is full, seal it; a complete row of an older generation is left
+ * to the flush, which is woken.  Called with stripe_bitmap_spin held,
+ * which may be dropped and re-acquired around the seal; r must not be
+ * used after this returns.
+ */
+static void
+hammer2_raid6_col_done_locked(hammer2_dev_t *hmp, struct hammer2_open_row *r,
+			      int *wakep)
+{
+	if (!hammer2_raid6_row_complete(hmp, r))
+		return;
+	if (r->gen != hmp->rz_gen && hmp->rz_gen_waiting)
+		*wakep = 1;
+	if (r->n_alloc >= r->ndata) {
+		hammer2_rz_seal_full++;
+		atomic_add_64(&hmp->rs_seal_full, 1);
+		hammer2_raid6_seal_row_locked_to_unlocked(hmp, r);
+	}
+}
+
+/*
+ * Putblk, second half: the column's buffer has been disposed (bdwrite'n
+ * or, if dropped, released).  Mark it done and seal the row if that
+ * completes it.
+ */
+void
+hammer2_raid6_open_row_put_done(hammer2_dev_t *hmp, hammer2_off_t phys_off,
+				int disk_idx)
+{
+	struct hammer2_open_row *r;
+	int wake = 0;
+
+	hammer2_spin_ex(&hmp->stripe_bitmap_spin);
+	r = hammer2_raid6_open_row_get_locked(hmp, phys_off, disk_idx,
+					      hmp->raid_config.stripe_unit);
+	KKASSERT(r->put_mask & (1U << disk_idx));
+	r->done_mask |= 1U << disk_idx;
+	hammer2_raid6_col_done_locked(hmp, r, &wake);
+	hammer2_spin_unex(&hmp->stripe_bitmap_spin);
 	if (wake)
 		wakeup(&hmp->open_rows);
-	if (to_free)
-		kfree(to_free, M_HAMMER2);
 }
 
 /*
@@ -2637,28 +2816,26 @@ hammer2_raid6_col_release(hammer2_dev_t *hmp, hammer2_off_t phys_off,
 			  int disk_idx)
 {
 	struct hammer2_open_row *r;
-	void *zero;
-	size_t bytes;
-	int need = 0;
+	uint32_t bit;
+	int wake = 0;
 
-	if (!hmp->open_rows_inited || disk_idx < 0)
+	if (!hmp->open_rows_inited || disk_idx < 0 ||
+	    disk_idx >= hmp->raid_config.ndisks)
 		return;
-	bytes = hmp->raid_config.stripe_unit;
-	zero = kmalloc(bytes, M_HAMMER2, M_WAITOK | M_ZERO);
+	bit = 1U << disk_idx;
 	hammer2_spin_ex(&hmp->stripe_bitmap_spin);
 	r = hammer2_raid6_open_row_find(hmp, hammer2_raid6_slot(phys_off,
-					     bytes));
-	if (r)
-		need = ((r->alloc_mask & (1U << disk_idx)) &&
-			r->col_data[disk_idx] == NULL);
-	hammer2_spin_unex(&hmp->stripe_bitmap_spin);
-	if (need) {
+					     hmp->raid_config.stripe_unit));
+	if (r && (r->alloc_mask & bit) && (r->put_mask & bit) == 0) {
 		hammer2_rz_col_released++;
-		hammer2_raid6_open_row_add_data(hmp, phys_off, disk_idx,
-						zero, bytes, 1);
-	} else {
-		kfree(zero, M_HAMMER2);
+		r->put_mask |= bit;
+		r->zero_mask |= bit;
+		r->done_mask |= bit;
+		hammer2_raid6_col_done_locked(hmp, r, &wake);
 	}
+	hammer2_spin_unex(&hmp->stripe_bitmap_spin);
+	if (wake)
+		wakeup(&hmp->open_rows);
 }
 
 /*
@@ -2761,7 +2938,7 @@ hammer2_raid6_seal_all_open_rows(hammer2_dev_t *hmp)
 
 			for (d = 0; d < hmp->raid_config.ndisks; d++) {
 				if ((stuck->alloc_mask & (1U << d)) &&
-				    stuck->col_data[d] == NULL)
+				    (stuck->done_mask & (1U << d)) == 0)
 					pend |= 1U << d;
 			}
 			hammer2_rz_gen_wait_fail++;
@@ -3395,7 +3572,7 @@ hammer2_raid6_col_rewrite(hammer2_dev_t *hmp, hammer2_chain_t *chain)
 	hammer2_spin_ex(&hmp->stripe_bitmap_spin);
 	r = isset(hmp->stripe_open, slot) ?
 	    hammer2_raid6_open_row_find(hmp, slot) : NULL;
-	if (r == NULL || r->col_data[d] != NULL) {
+	if (r == NULL || (r->put_mask & (1U << d))) {
 		hammer2_spin_unex(&hmp->stripe_bitmap_spin);
 		return 1;
 	}

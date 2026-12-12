@@ -76,6 +76,7 @@
 #include <sys/diskslice.h>
 #include <sys/tree.h>
 #define HAMMER2_ROWPOOL_MAX	4	/* scratch sets kept per mount */
+#define HAMMER2_ACCPOOL_MAX	128	/* P/Q accumulators kept per mount */
 #include <sys/malloc.h>
 #include <sys/mount.h>
 #include <sys/vnode.h>
@@ -1131,11 +1132,18 @@ typedef struct hammer2_volume hammer2_volume_t;
  * hmp->open_rows TAILQ; entries are kmalloc'd at register and
  * kfree'd at seal.
  *
- * col_data[disk_idx] is the kmalloc'd byte buffer of that column's
- * data; ownership passes from putblk's raid6_data via
- * hammer2_raid6_open_row_add_data().  NULL until the chain
- * putblk's; alloc_mask bit set means the slot is reserved but
- * col_data may still be NULL until the chain flushes.
+ * The row keeps only its P and Q (S3, oct-review.md section 5): putblk
+ * folds each column into p_acc/q_acc from the buffer it is about to
+ * write (hammer2_raid6_open_row_fold), so no copy of a data column is
+ * held until the seal.  alloc_mask bit set means the slot is reserved;
+ * put_mask, the put has started (the column is "arrived" for
+ * hammer2_raid6_col_arrived); done_mask, the column is folded and its
+ * buffer disposed.  The row is complete when done_mask covers
+ * alloc_mask.  zero_mask columns were released (never put): zero on
+ * disk and in P/Q.  drop_data[] holds a copy only of a column putblk
+ * did not write (its disk had failed), for row_io to write if the disk
+ * takes writes again.  refold: a column was put twice, so p_acc/q_acc
+ * are stale and the seal recomputes them from the columns.
  *
  * gen is hmp->rz_gen when the row was registered.  The flush advances
  * rz_gen, which closes every older row to new reservations, then waits
@@ -1192,10 +1200,18 @@ struct hammer2_open_row {
 	int		n_alloc;	/* popcount(alloc_mask) */
 	int		ndata;		/* cached rc->ndata */
 	size_t		bytes;		/* cached stripe_unit */
-	uint32_t	dropped_mask;	/* cols putblk did not write (disk failed) */
 	uint32_t	gen;		/* hmp->rz_gen at registration */
 	uint32_t	sub_mask;	/* columns managed as sub-columns */
-	void		*col_data[HAMMER2_MAX_VOLUMES];
+	uint32_t	put_mask;	/* puts started (arrived) */
+	uint32_t	done_mask;	/* folded and disposed */
+	uint32_t	zero_mask;	/* released: zero, nothing folded */
+	int		nfolded;	/* columns in p_acc/q_acc */
+	int		folding;	/* a put is folding into p_acc/q_acc */
+	int		fold_waiters;
+	int		refold;		/* recompute P/Q at the seal */
+	void		*p_acc;		/* P so far; NULL until the first fold */
+	void		*q_acc;		/* Q so far */
+	void		*drop_data[HAMMER2_MAX_VOLUMES]; /* dropped columns */
 	struct hammer2_subcol *sub[HAMMER2_MAX_VOLUMES]; /* open ones */
 };
 
@@ -1295,13 +1311,12 @@ struct hammer2_dev {
 	 * partially-filled rows in flight.  Earlier fixed-array
 	 * versions forced a seal of incomplete rows when the array
 	 * filled, which clobbered parity for any chain whose putblk
-	 * arrived after the seal (see commit history; the
-	 * hammer2_raid6_open_row_add_data fallback path documents the
-	 * bug).
+	 * arrived after the seal (see commit history).
 	 *
-	 * Peak memory per hmp is (in-flight rows) × ndata × stripe_unit
-	 * for col_data buffers, briefly at TXG flush.  Row metadata
-	 * itself is ~160 bytes per entry.
+	 * Peak memory per hmp is (in-flight rows) × 2 × stripe_unit
+	 * for the P/Q accumulators (S3).  Row metadata itself is under
+	 * 1 KB per entry.  accpool keeps freed accumulators for reuse
+	 * (vfs.hammer2.rz_acc_pool of them), under stripe_bitmap_spin.
 	 */
 	TAILQ_HEAD(, hammer2_open_row) open_rows;	/* by registration (so by gen) */
 	TAILQ_HEAD(, hammer2_open_row) open_rows_pack;	/* current gen, can take a column */
@@ -1314,6 +1329,8 @@ struct hammer2_dev {
 	volatile int	rz_sealing;		/* rows unlinked, not yet written */
 	volatile uint64_t rz_free_epoch;	/* bumped when bulkfree frees a row */
 	struct hammer2_subcol *sc_open;		/* the open sub-column, if any */
+	void		*accpool[HAMMER2_ACCPOOL_MAX];
+	int		accpool_n;
 
 	/*
 	 * Async seal (oct-review P3 phase 2): rows whose P/Q/zero-column
@@ -2391,16 +2408,6 @@ hammer2_raid6_disk_writable(hammer2_dev_t *hmp, int disk_idx)
 }
 
 /*
- * One data column in a v3 RAIDZ2-native row.  Used to drive
- * hammer2_io_raid6_write_row() with one or many columns at once.
- */
-typedef struct hammer2_row_col {
-	int	disk_idx;	/* per-row data column's disk (not p/q) */
-	void	*data;		/* column bytes (stripe_unit long) */
-	size_t	bytes;		/* always == stripe_unit */
-} hammer2_row_col_t;
-
-/*
  * Parity writes of one sealed row that have been started, to be waited
  * for and released by the caller (or by the reaper, see async seal).
  */
@@ -2418,9 +2425,9 @@ struct hammer2_pq_ent {
 	int		disk[HAMMER2_PQ_MAXBUFS];
 };
 
-int hammer2_io_raid6_write_row(hammer2_dev_t *hmp,
-		hammer2_off_t phys_off, const hammer2_row_col_t *cols,
-		int ncols, size_t bytes, struct hammer2_pq_ent *pe);
+int hammer2_io_raid6_write_pq(hammer2_dev_t *hmp,
+		hammer2_off_t phys_off, const void *p_src, const void *q_src,
+		size_t bytes, struct hammer2_pq_ent *pe);
 void hammer2_pq_add(struct hammer2_pq_ent *pe, struct buf *bp, int disk);
 void hammer2_pq_throttle(hammer2_dev_t *hmp);
 struct hammer2_pq_ent *hammer2_pq_register(hammer2_dev_t *hmp,
@@ -2437,16 +2444,19 @@ void hammer2_pq_stop(hammer2_dev_t *hmp);
 /*
  * Open-row packing (6C).  See struct hammer2_open_row in
  * hammer2_ondisk.c.  open_row_init/free handle lifecycle; alloc_in_row
- * is consulted from stripe_alloc; add_data is the putblk DATA-path
- * sink that captures col bytes for deferred P/Q; seal_all is called
+ * is consulted from stripe_alloc; open_row_fold (before the bp is
+ * disposed) and open_row_put_done (after) are the putblk DATA-path
+ * sink that folds the column into the row's P/Q; seal_all is called
  * from the TXG flush hook before VOP_FSYNC.
  */
 struct hammer2_open_row;
 void hammer2_raid6_open_rows_init(hammer2_dev_t *hmp);
 void hammer2_raid6_open_rows_free(hammer2_dev_t *hmp);
-void hammer2_raid6_open_row_add_data(hammer2_dev_t *hmp,
+void hammer2_raid6_open_row_fold(hammer2_dev_t *hmp,
 		hammer2_off_t phys_off, int disk_idx,
-		void *data /* takes ownership */, size_t bytes, int dropped);
+		const void *src, size_t bytes, int dropped);
+void hammer2_raid6_open_row_put_done(hammer2_dev_t *hmp,
+		hammer2_off_t phys_off, int disk_idx);
 int  hammer2_raid6_seal_all_open_rows(hammer2_dev_t *hmp);
 int  hammer2_raid6_col_arrived(hammer2_dev_t *hmp,
 			       const hammer2_blockref_t *bref);
@@ -2616,6 +2626,14 @@ extern long hammer2_rz_cols_alloc;	/* v3 columns reserved by stripe_alloc */
 extern long hammer2_rz_rewrite_slots;	/* rewrites that took a fresh slot */
 extern long hammer2_rz_col_released;
 extern long hammer2_rz_put_anomaly;	/* second put on an arrived column */
+extern long hammer2_rz_fold_cols;	/* columns folded into P/Q at put */
+extern long hammer2_rz_fold_ns;		/* ns folding, total */
+extern long hammer2_rz_fold_wait;	/* folds that waited for another */
+extern long hammer2_rz_acc_miss;	/* accumulators kmalloc'd (pool empty) */
+extern long hammer2_rz_refold;		/* seals that recomputed P/Q */
+extern long hammer2_rz_refold_err;	/* columns a refold could not read */
+extern int hammer2_rz_acc_pool;		/* accumulators kept per mount */
+extern int hammer2_rz_refold_test;	/* test: refold every row at the seal */
 extern long hammer2_rz_gen_wait_fail;	/* flushes failed by a gen wait */
 extern long hammer2_rz_seal_full;	/* rows sealed when filled */
 extern long hammer2_rz_seal_flush;	/* rows sealed by a flush */

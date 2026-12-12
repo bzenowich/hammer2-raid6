@@ -925,19 +925,29 @@ _hammer2_io_putblk(hammer2_io_t **diop HAMMER2_IO_DEBUG_ARGS)
 		 * Non-errored disposal of bp
 		 */
 		if (orefs & HAMMER2_DIO_DIRTY) {
-			char *raid6_data = NULL;
 			char *md_mirror_data = NULL;
 			int rz_meta = 0;
+			int rz_col = 0;
 			int dropped;
 
 			dio_write_stats_update(dio, bp);
 
 			/*
-			 * v3 RAIDZ2-native: capture the data column for
-			 * parity-protected btypes (DATA/DIRENT) before
-			 * releasing bp.  Parity is computed after bp is
-			 * released so write_scratch's P/Q writes do not
-			 * contend with this bp.
+			 * RAID6 degraded: if this DIO's device is a failed
+			 * disk, the data column is not written to it.
+			 */
+			dropped = (hmp->raid_type == HAMMER2_RAID_TYPE_RAID6 &&
+				   hmp->raid_nfailed > 0 &&
+				   dio->disk_idx >= 0 &&
+				   hmp->raid_failed[dio->disk_idx]);
+
+			/*
+			 * v3 RAIDZ2-native: fold the data column of the
+			 * parity-protected btypes (DATA/DIRENT) into its
+			 * open row's P/Q straight from bp, before bp is
+			 * disposed (S3: no copy).  The row may seal only
+			 * after the disposal (open_row_put_done below), so
+			 * a seal's P/Q writes never wait with this bp held.
 			 *
 			 * For metadata btypes (INODE/INDIRECT/FREEMAP_*)
 			 * we capture for the mirror copies on the sibling
@@ -947,9 +957,11 @@ _hammer2_io_putblk(hammer2_io_t **diop HAMMER2_IO_DEBUG_ARGS)
 				if (dio->btype == HAMMER2_BREF_TYPE_DATA ||
 				    dio->btype == HAMMER2_BREF_TYPE_DIRENT) {
 					bkvasync(bp);
-					raid6_data = kmalloc(psize,
-					    M_HAMMER2, M_WAITOK);
-					bcopy(bp->b_data, raid6_data, psize);
+					hammer2_raid6_open_row_fold(hmp,
+					    pbase & HAMMER2_RAID6_PHYS_MASK,
+					    dio->disk_idx, bp->b_data, psize,
+					    dropped);
+					rz_col = 1;
 				} else if (dio->btype ==
 					    HAMMER2_BREF_TYPE_INODE ||
 					   dio->btype ==
@@ -967,20 +979,10 @@ _hammer2_io_putblk(hammer2_io_t **diop HAMMER2_IO_DEBUG_ARGS)
 				}
 			}
 
-			/*
-			 * RAID6 degraded: if this DIO's device is a failed
-			 * disk, skip writing the data column to it.
-			 * Parity is updated below after bp is released.
-			 */
-			if (hmp->raid_type == HAMMER2_RAID_TYPE_RAID6 &&
-			    hmp->raid_nfailed > 0 &&
-			    dio->disk_idx >= 0 &&
-			    hmp->raid_failed[dio->disk_idx]) {
-				if (bp)
-					brelse(bp);
+			if (dropped) {
+				brelse(bp);
 				bp = NULL;
 			}
-			dropped = (bp == NULL);	/* primary not written */
 
 			/*
 			 * Allows dirty buffers to accumulate and
@@ -1042,21 +1044,15 @@ _hammer2_io_putblk(hammer2_io_t **diop HAMMER2_IO_DEBUG_ARGS)
 			/*
 			 * v3 RAIDZ2-native deferred parity (6C packing).
 			 *
-			 * Hand the col bytes to the open-row tracker.  P/Q
-			 * is computed when the row fills (n_alloc==ndata
-			 * and all data present) or at TXG flush boundary
+			 * The column is folded into its row's P/Q; mark it
+			 * done.  The row seals when it fills (n_alloc ==
+			 * ndata, every column done) or at the TXG flush
 			 * via hammer2_raid6_seal_all_open_rows().
-			 *
-			 * Ownership of raid6_data passes to the tracker;
-			 * it kfree's after the row seals.
 			 */
-			if (raid6_data) {
-				hammer2_off_t phys_off =
-				    pbase & HAMMER2_RAID6_PHYS_MASK;
-				hammer2_raid6_open_row_add_data(hmp,
-				    phys_off, dio->disk_idx,
-				    raid6_data, psize, dropped);
-				raid6_data = NULL;
+			if (rz_col) {
+				hammer2_raid6_open_row_put_done(hmp,
+				    pbase & HAMMER2_RAID6_PHYS_MASK,
+				    dio->disk_idx);
 			}
 
 			/*
@@ -1101,7 +1097,7 @@ _hammer2_io_putblk(hammer2_io_t **diop HAMMER2_IO_DEBUG_ARGS)
 
 		/*
 		 * v3: a dirtied DATA/DIRENT dio whose I/O errored (GOOD
-		 * clear) never reaches the open_row_add_data above.  Its
+		 * clear) never reaches the open_row_fold above.  Its
 		 * column is still reserved, and a row of an older
 		 * generation seals only once every reserved column has
 		 * arrived, so release it as a zero column.

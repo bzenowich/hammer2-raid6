@@ -81,7 +81,7 @@ run_group() {
 }
 
 # Determine which groups to run
-GROUPS="${*:-A B C D E F G H I J K L N P Q S T U V W X Y Z ST M}"
+GROUPS="${*:-A B C D E F G H I J K L N P Q S T U V W X Y Z ST M FO}"
 
 for GROUP in $GROUPS; do
     case $GROUP in
@@ -112,7 +112,8 @@ for GROUP in $GROUPS; do
     Y) run_group "Group Y" "$SCRIPTDIR/test_y_parity_scrub.sh" ;;
     Z) run_group "Group Z" "$SCRIPTDIR/test_z_meta3copy.sh" ;;
     ST) run_group "Group ST" "$SCRIPTDIR/test_st_stats.sh" ;;
-    *) echo "Unknown group: $GROUP (valid: A B C D E F G H I J K L M N O P Q R S T U V W X Y Z ST)" ;;
+    FO) run_group "Group FO" "$SCRIPTDIR/test_fo_fold.sh" ;;
+    *) echo "Unknown group: $GROUP (valid: A B C D E F G H I J K L M N O P Q R S T U V W X Y Z ST FO)" ;;
     esac
 done
 
