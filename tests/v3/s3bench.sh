@@ -7,7 +7,7 @@ SCRIPTDIR=$(dirname "$0")
 PARITY_CHECK=0
 LABEL="$1"; MB="${2:-1024}"
 c() { sysctl -n vfs.hammer2.$1 2>/dev/null || echo 0; }
-RAND=/var/tmp/s3rand
+RAND=${RAND:-/var/tmp/s3rand}
 [ -f $RAND ] || dd if=/dev/urandom of=$RAND bs=1m count=256 2>/dev/null
 setup_fresh 2g
 S0=$(c rz_seal_ns); N0=$(c rz_seal_cnt); F0=$(c rz_fold_ns); W0=$(c rz_pq_bp_wait)
