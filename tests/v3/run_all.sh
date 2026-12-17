@@ -35,6 +35,35 @@ export NDISKS
 
 SCRIPTDIR=$(dirname "$0")
 
+# The groups set global vfs.hammer2 tunables (fault injection, test
+# hooks, autoreclaim_pct=0, ...) and leave them set.  Snapshot them now
+# and put them back when the suite exits, so a later mount of a real
+# array does not inherit test settings.
+H2_TUNABLES="async_seal async_seal_max autoreclaim_pct cluster_data_read_v3
+ inject_delay_ms inject_delay_ms_disk_mask inject_eio_autofail
+ inject_eio_disk_mask inject_gone inject_hold_ms inject_hold_ms_disk_mask
+ inject_mount_fail inject_pq_defer_ms inject_wio_disk_mask io_timeout_ms
+ md_3copy_upgrade md_read_spread pq_test quorum_force raid6_gen_wait_ms
+ raid6_put_stall_ms raid6_simd raid6_subcol_max raid6_subcol_test
+ resilver_ckpt_slots resilver_skip_unalloc resilver_stop_slots
+ rz_refold_test"
+H2_SAVED=""
+for t in $H2_TUNABLES; do
+    v=$(sysctl -n vfs.hammer2.$t 2>/dev/null) && H2_SAVED="$H2_SAVED vfs.hammer2.$t=$v"
+done
+restore_tunables() {
+    for kv in $H2_SAVED; do
+        sysctl "$kv" > /dev/null 2>&1 || true
+    done
+}
+trap restore_tunables EXIT
+trap 'exit 130' INT TERM
+
+# Fail early if another RAID6 array is mounted (common.sh has the check
+# and exits 3; each group script repeats it when it sources common.sh).
+# After the snapshot: sourcing common.sh already sets test tunables.
+( . "$SCRIPTDIR/common.sh" ) || exit $?
+
 echo "v3 RAIDZ2-native test suite: NDISKS=$NDISKS (${DISK_LIST:-${DISK_PREFIX:-/dev/vbd}N${DISK_SUFFIX}} substrate)"
 
 TOTAL_PASS=0

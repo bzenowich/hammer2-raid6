@@ -29,6 +29,24 @@ DISK_SUFFIX="${DISK_SUFFIX:-}"
 MNTPT=/mnt/v3test
 PASS=0; FAIL=0; TOTAL=0; ERRORS=""
 
+# Refuse to run while another multi-device (RAID6) hammer2 volume is
+# mounted.  The fault-injection knobs (vfs.hammer2.inject_gone,
+# inject_eio_disk_mask, inject_wio_disk_mask, ...) are global: they act
+# on every mounted array, not just the one under test.  On the Pi a
+# Group X run with the FlyNAS array mounted failed two of its live
+# members (2026-12-12 and 2026-12-17).  H2TEST_ALLOW_MOUNTED=1 overrides.
+other_raid6_mounts() {
+    mount -t hammer2 2>/dev/null |
+        awk -v m="$MNTPT" '$3 != m && $1 ~ /:/ { print $1 " on " $3 }'
+}
+if [ "${H2TEST_ALLOW_MOUNTED:-0}" != 1 ] && [ -n "$(other_raid6_mounts)" ]; then
+    echo "REFUSING to run: other hammer2 RAID6 volumes are mounted:" >&2
+    other_raid6_mounts | sed 's/^/    /' >&2
+    echo "The vfs.hammer2.inject_* sysctls are global and would fail their" >&2
+    echo "members.  Unmount them first (H2TEST_ALLOW_MOUNTED=1 overrides)." >&2
+    exit 3
+fi
+
 # Return the device path for disk index $1 (logical 0..NDISKS-1)
 disk_dev() {
     if [ -n "$DISK_LIST" ]; then
